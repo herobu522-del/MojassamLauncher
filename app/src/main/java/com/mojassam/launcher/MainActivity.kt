@@ -18,6 +18,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.speech.tts.TextToSpeech
 import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -29,9 +30,11 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -57,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -82,11 +86,12 @@ import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.android.style.sources.VectorSource
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.time.chrono.HijrahDate
 import java.time.format.DateTimeFormatter
 import java.util.*
-import kotlin.math.roundToInt
+import kotlin.math.*
 
 enum class IconTheme(val label: String) {
     DEFAULT("افتراضي"),
@@ -109,16 +114,37 @@ enum class WidgetTab(val label: String) {
     MAPS("خرائط")
 }
 
+enum class ThemeMode(val label: String) {
+    AUTO("تلقائي"),
+    DAY("نهار"),
+    NIGHT("ليل")
+}
+
 data class InstalledApp(
     val label: String,
     val packageName: String
+)
+
+data class RouteStep(
+    val instruction: String,
+    val distanceMeters: Double,
+    val location: LatLng,
+    val streetName: String
 )
 
 data class RouteInfo(
     val distanceText: String,
     val durationText: String,
     val geoJson: String,
-    val target: LatLng
+    val target: LatLng,
+    val targetName: String,
+    val steps: List<RouteStep>
+)
+
+data class SearchPlace(
+    val name: String,
+    val subtitle: String,
+    val latLng: LatLng
 )
 
 class MainActivity : ComponentActivity() {
@@ -142,10 +168,46 @@ fun CarLauncherScreen() {
     val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("mojassam_prefs", Context.MODE_PRIVATE) }
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    val nowPlaying by MediaNotificationListener.nowPlaying.collectAsState()
 
-    var isNight by remember { mutableStateOf(prefs.getBoolean("is_night", false)) }
-    var followCar by remember { mutableStateOf(true) }
-    var is3DView by remember { mutableStateOf(true) }
+    // Text-to-Speech (Arabic Voice Guidance)
+    var ttsReady by remember { mutableStateOf(false) }
+    val tts = remember {
+        var instance: TextToSpeech? = null
+        instance = TextToSpeech(context) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                val res = instance?.setLanguage(Locale("ar"))
+                ttsReady = res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED
+            }
+        }
+        instance
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            try {
+                tts.stop()
+                tts.shutdown()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun speakArabic(text: String) {
+        if (ttsReady && text.isNotBlank()) {
+            try {
+                tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "mojassam_nav")
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    // Settings State
+    var themeMode by remember {
+        mutableStateOf(
+            runCatching { ThemeMode.valueOf(prefs.getString("theme_mode", "AUTO") ?: "AUTO") }
+                .getOrDefault(ThemeMode.AUTO)
+        )
+    }
     var iconTheme by remember {
         mutableStateOf(
             runCatching { IconTheme.valueOf(prefs.getString("icon_theme", "DEFAULT") ?: "DEFAULT") }
@@ -158,6 +220,42 @@ fun CarLauncherScreen() {
                 .getOrDefault(WallpaperMode.MAP)
         )
     }
+
+    // Saved Home & Work Locations
+    var homeLatLng by remember {
+        mutableStateOf(
+            if (prefs.contains("home_lat")) {
+                LatLng(prefs.getFloat("home_lat", 0f).toDouble(), prefs.getFloat("home_lng", 0f).toDouble())
+            } else null
+        )
+    }
+    var workLatLng by remember {
+        mutableStateOf(
+            if (prefs.contains("work_lat")) {
+                LatLng(prefs.getFloat("work_lat", 0f).toDouble(), prefs.getFloat("work_lng", 0f).toDouble())
+            } else null
+        )
+    }
+
+    // Recent Apps History
+    var recentPackages by remember {
+        mutableStateOf(
+            prefs.getString("recent_pkgs", "")
+                ?.split(",")
+                ?.filter { it.isNotBlank() }
+                ?: emptyList()
+        )
+    }
+
+    fun recordRecentApp(pkg: String) {
+        if (pkg.isBlank()) return
+        val updated = (listOf(pkg) + recentPackages.filter { it != pkg }).take(12)
+        recentPackages = updated
+        prefs.edit().putString("recent_pkgs", updated.joinToString(",")).apply()
+    }
+
+    var followCar by remember { mutableStateOf(true) }
+    var is3DView by remember { mutableStateOf(true) }
     var activeTab by remember { mutableStateOf(WidgetTab.YOUTUBE) }
 
     var currentLocation by remember { mutableStateOf(LatLng(30.0444, 31.2357)) }
@@ -166,11 +264,17 @@ fun CarLauncherScreen() {
     var hasGpsFix by remember { mutableStateOf(false) }
 
     var selectedPin by remember { mutableStateOf<LatLng?>(null) }
+    var selectedPinName by remember { mutableStateOf("نقطة محددة") }
     var activeRoute by remember { mutableStateOf<RouteInfo?>(null) }
+    var currentStepIndex by remember { mutableIntStateOf(0) }
+    var lastSpokenKey by remember { mutableStateOf("") }
+    var lastRerouteMs by remember { mutableLongStateOf(0L) }
     var routeLoading by remember { mutableStateOf(false) }
 
     var showSettings by remember { mutableStateOf(false) }
     var showAppsDrawer by remember { mutableStateOf(false) }
+    var showRecentDialog by remember { mutableStateOf(false) }
+    var showSearchDialog by remember { mutableStateOf(false) }
     var isPlayingMock by remember { mutableStateOf(false) }
 
     val maxVol = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
@@ -182,15 +286,73 @@ fun CarLauncherScreen() {
     var currentClock by remember { mutableStateOf(getTimeText()) }
     var gregDate by remember { mutableStateOf(getGregorianDate()) }
     val hijriDate = remember { getHijriDate() }
+    var autoIsNight by remember { mutableStateOf(computeIsNight(currentLocation.latitude, currentLocation.longitude)) }
 
     LaunchedEffect(Unit) {
         while (true) {
             currentClock = getTimeText()
             gregDate = getGregorianDate()
+            autoIsNight = computeIsNight(currentLocation.latitude, currentLocation.longitude)
             delay(15_000)
         }
     }
 
+    val isNight = when (themeMode) {
+        ThemeMode.AUTO -> autoIsNight
+        ThemeMode.DAY -> false
+        ThemeMode.NIGHT -> true
+    }
+
+    fun persist() {
+        prefs.edit()
+            .putString("theme_mode", themeMode.name)
+            .putString("icon_theme", iconTheme.name)
+            .putString("wallpaper_mode", wallpaperMode.name)
+            .apply()
+    }
+
+    fun saveHome(loc: LatLng) {
+        homeLatLng = loc
+        prefs.edit()
+            .putFloat("home_lat", loc.latitude.toFloat())
+            .putFloat("home_lng", loc.longitude.toFloat())
+            .apply()
+        Toast.makeText(context, "تم حفظ موقع البيت", Toast.LENGTH_SHORT).show()
+    }
+
+    fun saveWork(loc: LatLng) {
+        workLatLng = loc
+        prefs.edit()
+            .putFloat("work_lat", loc.latitude.toFloat())
+            .putFloat("work_lng", loc.longitude.toFloat())
+            .apply()
+        Toast.makeText(context, "تم حفظ موقع العمل", Toast.LENGTH_SHORT).show()
+    }
+
+    fun startNavigationTo(dest: LatLng, label: String, isReroute: Boolean = false) {
+        routeLoading = true
+        scope.launch {
+            val result = fetchOsrmRoute(currentLocation, dest, label)
+            routeLoading = false
+            if (result != null) {
+                activeRoute = result
+                currentStepIndex = 0
+                lastSpokenKey = ""
+                selectedPin = null
+                followCar = true
+                if (isReroute) {
+                    speakArabic("تم إعادة حساب المسار")
+                } else {
+                    val first = result.steps.firstOrNull()?.instruction ?: "ابدأ التحرك"
+                    speakArabic("بدأ التوجيه. $first")
+                }
+            } else if (!isReroute) {
+                Toast.makeText(context, "تأكد من الإنترنت لحساب المسار", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    // Location Permission
     var hasLocationPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
@@ -214,6 +376,7 @@ fun CarLauncherScreen() {
         }
     }
 
+    // Live GPS Listener + Turn-by-Turn Advancement + Auto-Reroute
     DisposableEffect(hasLocationPermission) {
         val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
         val listener = object : LocationListener {
@@ -238,6 +401,31 @@ fun CarLauncherScreen() {
                         ),
                         650
                     )
+                }
+
+                // Turn-by-turn guidance update
+                val route = activeRoute
+                if (route != null && route.steps.isNotEmpty()) {
+                    val step = route.steps.getOrNull(currentStepIndex)
+                    if (step != null) {
+                        val distToStep = haversineMeters(newLatLng, step.location)
+                        if (distToStep < 32 && currentStepIndex < route.steps.lastIndex) {
+                            currentStepIndex++
+                        } else if (distToStep < 150 && lastSpokenKey != "near_$currentStepIndex") {
+                            lastSpokenKey = "near_$currentStepIndex"
+                            speakArabic("بعد ${distToStep.roundToInt()} متر، ${step.instruction}")
+                        } else if (distToStep < 45 && currentStepIndex == route.steps.lastIndex) {
+                            speakArabic("وصلت إلى وجهتك")
+                            activeRoute = null
+                        } else {
+                            // Auto-reroute if significantly off-path (> 450 m from current step target & moving)
+                            val nowMs = System.currentTimeMillis()
+                            if (distToStep > step.distanceMeters + 160 && nowMs - lastRerouteMs > 20_000L && loc.speed > 2.5f) {
+                                lastRerouteMs = nowMs
+                                startNavigationTo(route.target, route.targetName, isReroute = true)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -266,14 +454,6 @@ fun CarLauncherScreen() {
         }
     }
 
-    fun persist() {
-        prefs.edit()
-            .putBoolean("is_night", isNight)
-            .putString("icon_theme", iconTheme.name)
-            .putString("wallpaper_mode", wallpaperMode.name)
-            .apply()
-    }
-
     val panelBg = if (isNight) Color(0xCC0F172A) else Color(0xDCF8FAFC)
     val panelText = if (isNight) Color(0xFFF8FAFC) else Color(0xFF0F172A)
     val subCardBg = if (isNight) Color(0xB31E293B) else Color(0xDDE2E8F0)
@@ -291,6 +471,7 @@ fun CarLauncherScreen() {
                 onMapReady = { map -> mapRef = map },
                 onMapTap = { latLng ->
                     selectedPin = latLng
+                    selectedPinName = "نقطة مختارة"
                     followCar = false
                 }
             )
@@ -361,12 +542,20 @@ fun CarLauncherScreen() {
                     modifier = Modifier
                         .border(1.dp, subtleBorder, RoundedCornerShape(50))
                         .clickable {
-                            isNight = !isNight
+                            themeMode = when (themeMode) {
+                                ThemeMode.AUTO -> ThemeMode.NIGHT
+                                ThemeMode.NIGHT -> ThemeMode.DAY
+                                ThemeMode.DAY -> ThemeMode.AUTO
+                            }
                             persist()
                         }
                 ) {
                     Text(
-                        text = if (isNight) "ليل" else "نهار",
+                        text = when (themeMode) {
+                            ThemeMode.AUTO -> "تلقائي"
+                            ThemeMode.DAY -> "نهار"
+                            ThemeMode.NIGHT -> "ليل"
+                        },
                         color = panelText,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
@@ -376,18 +565,19 @@ fun CarLauncherScreen() {
             }
         }
 
-        // TOP END (Left in RTL): Navigation Banner + Tabbed YouTube/Bluetooth/Maps Widget Card
+        // TOP END (Left in RTL): Turn-by-Turn Navigation Banner + Search + Tabbed Widget Card
         Column(
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .padding(end = 16.dp, top = 12.dp)
-                .width(265.dp),
+                .width(275.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Navigation / Go Here Banner
+            // Turn-by-Turn Banner
+            val currentStep = activeRoute?.steps?.getOrNull(currentStepIndex)
             Surface(
                 shape = RoundedCornerShape(18.dp),
-                color = if (activeRoute != null || selectedPin != null) Color(0xFF1D4ED8) else Color(0xFF2563EB),
+                color = Color(0xFF1D4ED8),
                 shadowElevation = 8.dp
             ) {
                 Row(
@@ -404,35 +594,40 @@ fun CarLauncherScreen() {
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(32.dp)
+                                .size(34.dp)
                                 .background(Color.White.copy(alpha = 0.2f), RoundedCornerShape(10.dp)),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = if (activeRoute != null) Icons.Default.Navigation else Icons.Default.NearMe,
+                                imageVector = if (activeRoute != null) Icons.Default.Navigation else Icons.Default.Search,
                                 contentDescription = null,
                                 tint = Color.White,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(19.dp)
                             )
                         }
-                        Column {
+                        Column(
+                            modifier = Modifier.clickable {
+                                if (activeRoute == null && selectedPin == null) showSearchDialog = true
+                            }
+                        ) {
                             Text(
                                 text = when {
-                                    activeRoute != null -> "الملاحة نشطة"
-                                    selectedPin != null -> if (routeLoading) "جاري حساب المسار..." else "نقطة محددة على الخريطة"
-                                    else -> "الملاحة جاهزة"
+                                    currentStep != null -> currentStep.instruction
+                                    selectedPin != null -> if (routeLoading) "جاري حساب المسار..." else selectedPinName
+                                    else -> "ابحث عن مكان..."
                                 },
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp,
-                                maxLines = 1
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = when {
                                     activeRoute != null -> "${activeRoute!!.distanceText} • ${activeRoute!!.durationText}"
-                                    selectedPin != null -> "اضغط «روح له» لرسم المسار"
-                                    hasGpsFix -> "تم تحديد موقعك"
-                                    else -> "اضغط على الخريطة للاختيار"
+                                    selectedPin != null -> "اضغط «روح له» لبدء التوجيه الصوتي"
+                                    hasGpsFix -> "اضغط هنا للبحث بالاسم"
+                                    else -> "انتظار إشارة GPS"
                                 },
                                 color = Color(0xFFDBEAFE),
                                 fontSize = 10.sp,
@@ -444,7 +639,7 @@ fun CarLauncherScreen() {
                     if (activeRoute != null) {
                         TextButton(
                             onClick = { activeRoute = null },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
                         ) {
                             Text("إلغاء", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp)
                         }
@@ -452,18 +647,7 @@ fun CarLauncherScreen() {
                         Button(
                             onClick = {
                                 val dest = selectedPin ?: return@Button
-                                routeLoading = true
-                                scope.launch {
-                                    val result = fetchOsrmRoute(currentLocation, dest)
-                                    routeLoading = false
-                                    if (result != null) {
-                                        activeRoute = result
-                                        selectedPin = null
-                                        followCar = true
-                                    } else {
-                                        Toast.makeText(context, "تأكد من الإنترنت لحساب المسار", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
+                                startNavigationTo(dest, selectedPinName)
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color(0xFF1D4ED8)),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
@@ -471,6 +655,13 @@ fun CarLauncherScreen() {
                             enabled = !routeLoading
                         ) {
                             Text("روح له", fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
+                        }
+                    } else {
+                        IconButton(
+                            onClick = { showSearchDialog = true },
+                            modifier = Modifier.size(30.dp)
+                        ) {
+                            Icon(Icons.Default.Search, contentDescription = "بحث", tint = Color.White, modifier = Modifier.size(18.dp))
                         }
                     }
                 }
@@ -487,7 +678,6 @@ fun CarLauncherScreen() {
                     modifier = Modifier.padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Tab Switcher Row
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -516,36 +706,45 @@ fun CarLauncherScreen() {
                         }
                     }
 
-                    // Tab Content
                     when (activeTab) {
                         WidgetTab.YOUTUBE -> {
+                            val hasNotifAccess = remember(showSettings) {
+                                NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
+                            }
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(82.dp)
+                                    .height(74.dp)
                                     .clip(RoundedCornerShape(12.dp))
-                                    .background(
-                                        Brush.linearGradient(listOf(Color(0xFFDC2626), Color(0xFF9F1239)))
-                                    )
+                                    .background(Brush.linearGradient(listOf(Color(0xFFDC2626), Color(0xFF9F1239))))
                                     .clickable {
                                         val yt = context.packageManager.getLaunchIntentForPackage("com.google.android.youtube")
                                             ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com"))
+                                        recordRecentApp("com.google.android.youtube")
                                         safeLaunch(context, yt)
                                     },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Icon(
-                                        imageVector = Icons.Default.PlayCircleFilled,
-                                        contentDescription = "فتح يوتيوب",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(34.dp)
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier.padding(horizontal = 10.dp)
+                                ) {
+                                    Text(
+                                        text = if (nowPlaying.isActive) nowPlaying.title else "اضغط لفتح يوتيوب",
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "اضغط لفتح يوتيوب",
-                                        color = Color.White.copy(alpha = 0.92f),
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold
+                                        text = if (nowPlaying.isActive) nowPlaying.artist.ifBlank { "جاري التشغيل" }
+                                        else if (!hasNotifAccess) "فعّل قراءة اسم الأغنية من الإعدادات"
+                                        else "جاهز لعرض ما يعمل الآن",
+                                        color = Color.White.copy(alpha = 0.88f),
+                                        fontSize = 10.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -556,7 +755,7 @@ fun CarLauncherScreen() {
                             ) {
                                 IconButton(
                                     onClick = { sendMediaKey(audioManager, KeyEvent.KEYCODE_MEDIA_PREVIOUS) },
-                                    modifier = Modifier.size(36.dp)
+                                    modifier = Modifier.size(34.dp)
                                 ) {
                                     Icon(Icons.Default.SkipPrevious, contentDescription = "السابق", tint = panelText)
                                 }
@@ -566,7 +765,7 @@ fun CarLauncherScreen() {
                                         sendMediaKey(audioManager, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
                                     },
                                     colors = IconButtonDefaults.filledIconButtonColors(containerColor = Color(0xFF2563EB)),
-                                    modifier = Modifier.size(40.dp)
+                                    modifier = Modifier.size(38.dp)
                                 ) {
                                     Icon(
                                         imageVector = if (isPlayingMock) Icons.Default.Pause else Icons.Default.PlayArrow,
@@ -576,7 +775,7 @@ fun CarLauncherScreen() {
                                 }
                                 IconButton(
                                     onClick = { sendMediaKey(audioManager, KeyEvent.KEYCODE_MEDIA_NEXT) },
-                                    modifier = Modifier.size(36.dp)
+                                    modifier = Modifier.size(34.dp)
                                 ) {
                                     Icon(Icons.Default.SkipNext, contentDescription = "التالي", tint = panelText)
                                 }
@@ -588,21 +787,21 @@ fun CarLauncherScreen() {
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .background(subCardBg, RoundedCornerShape(12.dp))
-                                    .padding(10.dp),
+                                    .padding(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .size(34.dp)
+                                        .size(30.dp)
                                         .background(Color(0xFF2563EB), CircleShape),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Icon(Icons.Default.Bluetooth, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Default.Bluetooth, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
                                 }
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text("صوت البلوتوث والوسائط", color = panelText, fontWeight = FontWeight.Bold, fontSize = 11.sp)
-                                    Text("تحكم فوري في مستوى الصوت", color = panelText.copy(alpha = 0.7f), fontSize = 10.sp)
+                                    Text("تحكم فوري في الصوت", color = panelText.copy(alpha = 0.7f), fontSize = 10.sp)
                                 }
                             }
                             Row(
@@ -615,8 +814,7 @@ fun CarLauncherScreen() {
                                     value = currentVolume,
                                     onValueChange = { v ->
                                         currentVolume = v
-                                        val targetVol = (v * maxVol).roundToInt()
-                                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, (v * maxVol).roundToInt(), 0)
                                     },
                                     modifier = Modifier.weight(1f)
                                 )
@@ -633,7 +831,7 @@ fun CarLauncherScreen() {
                             ) {
                                 Button(
                                     onClick = { safeLaunch(context, Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) },
-                                    modifier = Modifier.weight(1f).height(34.dp),
+                                    modifier = Modifier.weight(1f).height(32.dp),
                                     contentPadding = PaddingValues(horizontal = 6.dp)
                                 ) {
                                     Text("إعدادات BT", fontSize = 11.sp, fontWeight = FontWeight.Bold)
@@ -641,7 +839,7 @@ fun CarLauncherScreen() {
                                 Button(
                                     onClick = { safeLaunch(context, Intent(Intent.ACTION_DIAL)) },
                                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF16A34A)),
-                                    modifier = Modifier.weight(1f).height(34.dp),
+                                    modifier = Modifier.weight(1f).height(32.dp),
                                     contentPadding = PaddingValues(horizontal = 6.dp)
                                 ) {
                                     Text("مكالمة", fontSize = 11.sp, fontWeight = FontWeight.Bold)
@@ -651,36 +849,41 @@ fun CarLauncherScreen() {
 
                         WidgetTab.MAPS -> {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Button(
-                                    onClick = {
-                                        wallpaperMode = WallpaperMode.MAP
-                                        followCar = true
-                                        persist()
-                                        mapRef?.animateCamera(
-                                            CameraUpdateFactory.newCameraPosition(
-                                                CameraPosition.Builder()
-                                                    .target(currentLocation)
-                                                    .zoom(if (is3DView) 16.8 else 15.2)
-                                                    .tilt(if (is3DView) 58.0 else 0.0)
-                                                    .bearing(if (is3DView) currentBearing.toDouble() else 0.0)
-                                                    .build()
-                                            )
-                                        )
-                                    },
-                                    modifier = Modifier.fillMaxWidth().height(36.dp)
+                                // Home & Work 1-tap Shortcuts
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Text("تمركز على موقعي الآن", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    Button(
+                                        onClick = {
+                                            val h = homeLatLng
+                                            if (h != null) startNavigationTo(h, "البيت")
+                                            else saveHome(selectedPin ?: currentLocation)
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0D9488)),
+                                        modifier = Modifier.weight(1f).height(34.dp),
+                                        contentPadding = PaddingValues(horizontal = 4.dp)
+                                    ) {
+                                        Text(if (homeLatLng != null) "البيت" else "حفظ البيت", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                    Button(
+                                        onClick = {
+                                            val w = workLatLng
+                                            if (w != null) startNavigationTo(w, "العمل")
+                                            else saveWork(selectedPin ?: currentLocation)
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4F46E5)),
+                                        modifier = Modifier.weight(1f).height(34.dp),
+                                        contentPadding = PaddingValues(horizontal = 4.dp)
+                                    ) {
+                                        Text(if (workLatLng != null) "العمل" else "حفظ العمل", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
                                 }
                                 Button(
-                                    onClick = {
-                                        val gm = context.packageManager.getLaunchIntentForPackage("com.google.android.apps.maps")
-                                            ?: Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0"))
-                                        safeLaunch(context, gm)
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0D9488)),
-                                    modifier = Modifier.fillMaxWidth().height(36.dp)
+                                    onClick = { showSearchDialog = true },
+                                    modifier = Modifier.fillMaxWidth().height(34.dp)
                                 ) {
-                                    Text("فتح خرائط جوجل", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    Text("بحث عن شارع أو محل", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                 }
                                 if (activeRoute != null || selectedPin != null) {
                                     OutlinedButton(
@@ -688,7 +891,8 @@ fun CarLauncherScreen() {
                                             activeRoute = null
                                             selectedPin = null
                                         },
-                                        modifier = Modifier.fillMaxWidth().height(34.dp)
+                                        modifier = Modifier.fillMaxWidth().height(32.dp),
+                                        contentPadding = PaddingValues(0.dp)
                                     ) {
                                         Text("مسح الدبوس والمسار", color = panelText, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                     }
@@ -700,7 +904,7 @@ fun CarLauncherScreen() {
             }
         }
 
-        // SPEEDOMETER (Bottom Right / Start)
+        // SPEEDOMETER (Bottom Start / Right)
         Surface(
             shape = RoundedCornerShape(20.dp),
             color = panelBg,
@@ -742,7 +946,7 @@ fun CarLauncherScreen() {
             }
         }
 
-        // RECENTER BUTTON (Bottom Left / End)
+        // RECENTER BUTTON (Bottom End / Left)
         if (wallpaperMode == WallpaperMode.MAP) {
             FloatingActionButton(
                 onClick = {
@@ -787,7 +991,7 @@ fun CarLauncherScreen() {
                     modifier = Modifier
                         .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 14.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     DockButton("خرائط", Icons.Default.Map, Color(0xFF0D9488), iconTheme, panelText) {
@@ -800,6 +1004,9 @@ fun CarLauncherScreen() {
                     }
                     DockButton("التطبيقات", Icons.Default.Apps, Color(0xFF7C3AED), iconTheme, panelText) {
                         showAppsDrawer = true
+                    }
+                    DockButton("المفتوحة", Icons.Default.History, Color(0xFF64748B), iconTheme, panelText) {
+                        showRecentDialog = true
                     }
                     DockButton("الإعدادات", Icons.Default.Settings, Color(0xFF475569), iconTheme, panelText) {
                         showSettings = true
@@ -817,22 +1024,62 @@ fun CarLauncherScreen() {
             }
         }
 
+        if (showSearchDialog) {
+            PlaceSearchDialog(
+                nearLocation = currentLocation,
+                onDismiss = { showSearchDialog = false },
+                onSelectPlace = { place ->
+                    showSearchDialog = false
+                    wallpaperMode = WallpaperMode.MAP
+                    selectedPin = place.latLng
+                    selectedPinName = place.name
+                    followCar = false
+                    mapRef?.animateCamera(
+                        CameraUpdateFactory.newCameraPosition(
+                            CameraPosition.Builder()
+                                .target(place.latLng)
+                                .zoom(16.0)
+                                .tilt(if (is3DView) 50.0 else 0.0)
+                                .build()
+                        )
+                    )
+                }
+            )
+        }
+
         if (showSettings) {
             SettingsDialog(
-                isNight = isNight,
+                context = context,
+                themeMode = themeMode,
                 wallpaperMode = wallpaperMode,
                 iconTheme = iconTheme,
                 onDismiss = { showSettings = false },
-                onNightChange = { isNight = it; persist() },
+                onThemeModeChange = { themeMode = it; persist() },
                 onWallpaperChange = { wallpaperMode = it; persist() },
-                onIconThemeChange = { iconTheme = it; persist() }
+                onIconThemeChange = { iconTheme = it; persist() },
+                onSaveHomeHere = { saveHome(selectedPin ?: currentLocation) },
+                onSaveWorkHere = { saveWork(selectedPin ?: currentLocation) }
             )
         }
 
         if (showAppsDrawer) {
             AppsDrawerDialog(
                 context = context,
+                onLaunchApp = { pkg -> recordRecentApp(pkg) },
                 onDismiss = { showAppsDrawer = false }
+            )
+        }
+
+        if (showRecentDialog) {
+            RecentAppsDialog(
+                context = context,
+                recentPackages = recentPackages,
+                onLaunchApp = { pkg -> recordRecentApp(pkg) },
+                onClear = {
+                    recentPackages = emptyList()
+                    prefs.edit().remove("recent_pkgs").apply()
+                },
+                onDismiss = { showRecentDialog = false }
             )
         }
     }
@@ -879,7 +1126,6 @@ fun Real3DMapView(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Reload base map style only when Day/Night changes
     LaunchedEffect(styleUrl, mapRef) {
         val map = mapRef ?: return@LaunchedEffect
         map.setStyle(Style.Builder().fromUri(styleUrl)) { style ->
@@ -889,27 +1135,22 @@ fun Real3DMapView(
         }
     }
 
-    // Smoothly update car arrow position & rotation without reloading the map!
     LaunchedEffect(carLocation, carBearing, loadedStyle) {
         val style = loadedStyle ?: return@LaunchedEffect
-        style.getSourceAs<GeoJsonSource>("mojassam-car-source")
-            ?.setGeoJson(pointGeoJson(carLocation))
-        style.getLayerAs<SymbolLayer>("mojassam-car-layer")
-            ?.setProperties(iconRotate(carBearing))
+        style.getSourceAs<GeoJsonSource>("mojassam-car-source")?.setGeoJson(pointGeoJson(carLocation))
+        style.getLayerAs<SymbolLayer>("mojassam-car-layer")?.setProperties(iconRotate(carBearing))
     }
 
-    // Smoothly update red destination pin
     LaunchedEffect(selectedPin, loadedStyle) {
         val style = loadedStyle ?: return@LaunchedEffect
         val pinJson = if (selectedPin != null) pointGeoJson(selectedPin) else emptyFeatureCollection()
         style.getSourceAs<GeoJsonSource>("mojassam-pin-source")?.setGeoJson(pinJson)
     }
 
-    // Smoothly update blue route line
     LaunchedEffect(activeRouteGeoJson, loadedStyle) {
         val style = loadedStyle ?: return@LaunchedEffect
-        val json = activeRouteGeoJson ?: emptyFeatureCollection()
-        style.getSourceAs<GeoJsonSource>("mojassam-route-source")?.setGeoJson(json)
+        style.getSourceAs<GeoJsonSource>("mojassam-route-source")
+            ?.setGeoJson(activeRouteGeoJson ?: emptyFeatureCollection())
     }
 
     AndroidView(
@@ -945,9 +1186,7 @@ private fun setupDynamicLayers(
     selectedPin: LatLng?,
     activeRouteGeoJson: String?
 ) {
-    // 1. Route Line Source & Layer (drawn below arrow & pin)
-    val routeJson = activeRouteGeoJson ?: emptyFeatureCollection()
-    style.addSource(GeoJsonSource("mojassam-route-source", routeJson))
+    style.addSource(GeoJsonSource("mojassam-route-source", activeRouteGeoJson ?: emptyFeatureCollection()))
     style.addLayer(
         LineLayer("mojassam-route-line", "mojassam-route-source").apply {
             setProperties(
@@ -959,7 +1198,6 @@ private fun setupDynamicLayers(
         }
     )
 
-    // 2. Red Destination Pin Source & Layer
     style.addImage("mojassam-red-pin", redPinBmp)
     val pinJson = if (selectedPin != null) pointGeoJson(selectedPin) else emptyFeatureCollection()
     style.addSource(GeoJsonSource("mojassam-pin-source", pinJson))
@@ -974,7 +1212,6 @@ private fun setupDynamicLayers(
         }
     )
 
-    // 3. Google-Maps-style 3D Blue Car Arrow Source & Layer
     style.addImage("mojassam-car-arrow", carArrowBmp)
     style.addSource(GeoJsonSource("mojassam-car-source", pointGeoJson(carLocation)))
     style.addLayer(
@@ -1017,14 +1254,12 @@ private fun createCarArrowBitmap(): Bitmap {
     val cx = size / 2f
     val cy = size / 2f
 
-    // Soft blue halo glow
     val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = AndroidColor.argb(65, 37, 99, 235)
         style = Paint.Style.FILL
     }
     canvas.drawCircle(cx, cy, 52f, glowPaint)
 
-    // Outer white border ring
     val whitePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = AndroidColor.WHITE
         style = Paint.Style.FILL
@@ -1038,7 +1273,6 @@ private fun createCarArrowBitmap(): Bitmap {
     }
     canvas.drawPath(outerPath, whitePaint)
 
-    // Right dark-blue bevel (gives 3D look)
     val rightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = AndroidColor.parseColor("#1D4ED8")
         style = Paint.Style.FILL
@@ -1051,7 +1285,6 @@ private fun createCarArrowBitmap(): Bitmap {
     }
     canvas.drawPath(rightPath, rightPaint)
 
-    // Left bright-blue bevel (gives 3D look)
     val leftPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = AndroidColor.parseColor("#3B82F6")
         style = Paint.Style.FILL
@@ -1102,13 +1335,11 @@ private fun createRedPinBitmap(): Bitmap {
     return bmp
 }
 
-private fun pointGeoJson(latLng: LatLng): String {
-    return """{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[${latLng.longitude},${latLng.latitude}]}}]}"""
-}
+private fun pointGeoJson(latLng: LatLng): String =
+    """{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[${latLng.longitude},${latLng.latitude}]}}]}"""
 
-private fun emptyFeatureCollection(): String {
-    return """{"type":"FeatureCollection","features":[]}"""
-}
+private fun emptyFeatureCollection(): String =
+    """{"type":"FeatureCollection","features":[]}"""
 
 private fun sendMediaKey(audioManager: AudioManager, keyCode: Int) {
     try {
@@ -1158,28 +1389,112 @@ fun DockButton(
     ) {
         Box(
             modifier = Modifier
-                .size(46.dp)
+                .size(44.dp)
                 .clip(RoundedCornerShape(14.dp))
                 .then(bgModifier),
             contentAlignment = Alignment.Center
         ) {
-            Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(24.dp))
+            Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(23.dp))
         }
         Spacer(Modifier.height(3.dp))
-        Text(text = label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = textColor)
+        Text(text = label, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = textColor)
+    }
+}
+
+@Composable
+fun PlaceSearchDialog(
+    nearLocation: LatLng,
+    onDismiss: () -> Unit,
+    onSelectPlace: (SearchPlace) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var query by remember { mutableStateOf("") }
+    var results by remember { mutableStateOf<List<SearchPlace>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = Color(0xFF0F172A),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 420.dp)
+                .border(1.dp, Color(0x3394A3B8), RoundedCornerShape(24.dp))
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("بحث عن مكان أو شارع", color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 16.sp)
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White)
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        placeholder = { Text("اكتب اسم شارع أو محل...", fontSize = 13.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = {
+                            if (query.isBlank()) return@Button
+                            loading = true
+                            scope.launch {
+                                results = searchPhotonPlaces(query, nearLocation)
+                                loading = false
+                            }
+                        },
+                        enabled = !loading
+                    ) {
+                        Text(if (loading) "..." else "بحث")
+                    }
+                }
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(results) { place ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color(0xFF1E293B),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelectPlace(place) }
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(place.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                if (place.subtitle.isNotBlank()) {
+                                    Text(place.subtitle, color = Color(0xFF94A3B8), fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
 @Composable
 fun SettingsDialog(
-    isNight: Boolean,
+    context: Context,
+    themeMode: ThemeMode,
     wallpaperMode: WallpaperMode,
     iconTheme: IconTheme,
     onDismiss: () -> Unit,
-    onNightChange: (Boolean) -> Unit,
+    onThemeModeChange: (ThemeMode) -> Unit,
     onWallpaperChange: (WallpaperMode) -> Unit,
-    onIconThemeChange: (IconTheme) -> Unit
+    onIconThemeChange: (IconTheme) -> Unit,
+    onSaveHomeHere: () -> Unit,
+    onSaveWorkHere: () -> Unit
 ) {
+    val hasNotifAccess = NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
+
     Dialog(onDismissRequest = onDismiss) {
         Surface(
             shape = RoundedCornerShape(24.dp),
@@ -1189,21 +1504,32 @@ fun SettingsDialog(
                 .border(1.dp, Color(0x3394A3B8), RoundedCornerShape(24.dp))
         ) {
             Column(
-                modifier = Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("إعدادات لانشراتي مجسّم", color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
+                    Text("إعدادات لانشراتي مجسّم", color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 17.sp)
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White)
                     }
                 }
 
-                Text("الخلفية", color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text("الوضع النهاري / الليلي", color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ThemeMode.entries.forEach { m ->
+                        FilterChip(
+                            selected = themeMode == m,
+                            onClick = { onThemeModeChange(m) },
+                            label = { Text(m.label, fontSize = 12.sp) }
+                        )
+                    }
+                }
+
+                Text("الخلفية", color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1217,7 +1543,7 @@ fun SettingsDialog(
                     }
                 }
 
-                Text("شكل الأيقونات", color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text("شكل الأيقونات", color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1231,13 +1557,26 @@ fun SettingsDialog(
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = onSaveHomeHere, modifier = Modifier.weight(1f)) {
+                        Text("حفظ البيت هنا", fontSize = 11.sp)
+                    }
+                    Button(onClick = onSaveWorkHere, modifier = Modifier.weight(1f)) {
+                        Text("حفظ العمل هنا", fontSize = 11.sp)
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        safeLaunch(context, Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    },
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("الوضع الليلي", color = Color.White, fontWeight = FontWeight.Bold)
-                    Switch(checked = isNight, onCheckedChange = onNightChange)
+                    Text(
+                        text = if (hasNotifAccess) "قراءة اسم الأغنية مفعّلة" else "تفعيل قراءة اسم الأغنية (YouTube/Music)",
+                        color = if (hasNotifAccess) Color(0xFF34D399) else Color.White,
+                        fontSize = 12.sp
+                    )
                 }
             }
         }
@@ -1245,17 +1584,16 @@ fun SettingsDialog(
 }
 
 @Composable
-fun AppsDrawerDialog(context: Context, onDismiss: () -> Unit) {
+fun AppsDrawerDialog(
+    context: Context,
+    onLaunchApp: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
     val apps = remember {
         val pm = context.packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         pm.queryIntentActivities(intent, 0)
-            .map {
-                InstalledApp(
-                    label = it.loadLabel(pm).toString(),
-                    packageName = it.activityInfo.packageName
-                )
-            }
+            .map { InstalledApp(it.loadLabel(pm).toString(), it.activityInfo.packageName) }
             .sortedBy { it.label }
     }
 
@@ -1290,7 +1628,10 @@ fun AppsDrawerDialog(context: Context, onDismiss: () -> Unit) {
                             color = Color(0xFF1E293B),
                             modifier = Modifier.clickable {
                                 val launch = context.packageManager.getLaunchIntentForPackage(app.packageName)
-                                if (launch != null) safeLaunch(context, launch)
+                                if (launch != null) {
+                                    onLaunchApp(app.packageName)
+                                    safeLaunch(context, launch)
+                                }
                                 onDismiss()
                             }
                         ) {
@@ -1303,6 +1644,96 @@ fun AppsDrawerDialog(context: Context, onDismiss: () -> Unit) {
                                 textAlign = TextAlign.Center,
                                 modifier = Modifier.padding(12.dp)
                             )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun RecentAppsDialog(
+    context: Context,
+    recentPackages: List<String>,
+    onLaunchApp: (String) -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val pm = context.packageManager
+    val apps = remember(recentPackages) {
+        recentPackages.mapNotNull { pkg ->
+            try {
+                val info = pm.getApplicationInfo(pkg, 0)
+                InstalledApp(pm.getApplicationLabel(info).toString(), pkg)
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = Color(0xFF0F172A),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 360.dp)
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("التطبيقات المفتوحة (${apps.size})", color = Color.White, fontWeight = FontWeight.ExtraBold)
+                    Row {
+                        if (apps.isNotEmpty()) {
+                            TextButton(onClick = onClear) {
+                                Text("مسح", color = Color(0xFFF87171))
+                            }
+                        }
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White)
+                        }
+                    }
+                }
+                if (apps.isEmpty()) {
+                    Text(
+                        text = "افتح أي تطبيق من قائمة التطبيقات وسيظهر هنا للتبديل السريع.",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(vertical = 18.dp)
+                    )
+                } else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 115.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(apps) { app ->
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = Color(0xFF1E293B),
+                                modifier = Modifier.clickable {
+                                    val launch = pm.getLaunchIntentForPackage(app.packageName)
+                                    if (launch != null) {
+                                        onLaunchApp(app.packageName)
+                                        safeLaunch(context, launch)
+                                    }
+                                    onDismiss()
+                                }
+                            ) {
+                                Text(
+                                    text = app.label,
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 2,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(14.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -1346,15 +1777,61 @@ private fun getHijriDate(): String {
     }
 }
 
-private suspend fun fetchOsrmRoute(start: LatLng, end: LatLng): RouteInfo? = withContext(Dispatchers.IO) {
+private fun computeIsNight(lat: Double, lng: Double): Boolean {
+    val cal = Calendar.getInstance()
+    val hour = cal.get(Calendar.HOUR_OF_DAY) + cal.get(Calendar.MINUTE) / 60.0
+    // Approximate solar sunrise/sunset using day of year & latitude
+    val dayOfYear = cal.get(Calendar.DAY_OF_YEAR)
+    val decl = Math.toRadians(23.45 * sin(Math.toRadians(360.0 / 365.0 * (dayOfYear - 81))))
+    val latRad = Math.toRadians(lat.coerceIn(-60.0, 60.0))
+    val cosH = (-tan(latRad) * tan(decl)).coerceIn(-0.99, 0.99)
+    val halfDayHours = Math.toDegrees(acos(cosH)) / 15.0
+    val tzHours = cal.timeZone.getOffset(cal.timeInMillis) / 3600000.0
+    val solarNoon = 12.0 + tzHours - (lng / 15.0)
+    val sunrise = solarNoon - halfDayHours
+    val sunset = solarNoon + halfDayHours
+    return hour < sunrise || hour >= sunset
+}
+
+private fun haversineMeters(a: LatLng, b: LatLng): Double {
+    val r = 6371000.0
+    val dLat = Math.toRadians(b.latitude - a.latitude)
+    val dLng = Math.toRadians(b.longitude - a.longitude)
+    val sin1 = sin(dLat / 2.0)
+    val sin2 = sin(dLng / 2.0)
+    val c = 2.0 * asin(sqrt(sin1 * sin1 + cos(Math.toRadians(a.latitude)) * cos(Math.toRadians(b.latitude)) * sin2 * sin2))
+    return r * c
+}
+
+private fun translateManeuver(type: String, modifier: String, street: String): String {
+    val base = when (type) {
+        "depart" -> "ابدأ التحرك"
+        "arrive" -> "وصلت إلى وجهتك"
+        "roundabout", "rotary" -> "ادخل الدوار واخرج"
+        "uturn" -> "ارجع يو تيرن"
+        else -> when (modifier) {
+            "right" -> "انعطف يميناً"
+            "sharp right" -> "انعطف يميناً حاداً"
+            "slight right" -> "انحرف قليلاً لليمين"
+            "left" -> "انعطف يساراً"
+            "sharp left" -> "انعطف يساراً حاداً"
+            "slight left" -> "انحرف قليلاً لليسار"
+            "uturn" -> "ارجع يو تيرن"
+            else -> "استمر للأمام"
+        }
+    }
+    return if (street.isNotBlank() && type != "arrive") "$base على $street" else base
+}
+
+private suspend fun fetchOsrmRoute(start: LatLng, end: LatLng, targetName: String): RouteInfo? = withContext(Dispatchers.IO) {
     try {
         val urlStr = "https://router.project-osrm.org/route/v1/driving/" +
             "${start.longitude},${start.latitude};${end.longitude},${end.latitude}" +
-            "?overview=full&geometries=geojson"
+            "?overview=full&geometries=geojson&steps=true"
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 8000
-            readTimeout = 8000
+            connectTimeout = 9000
+            readTimeout = 9000
         }
         if (conn.responseCode != 200) return@withContext null
         val body = conn.inputStream.bufferedReader().readText()
@@ -1366,6 +1843,31 @@ private suspend fun fetchOsrmRoute(start: LatLng, end: LatLng): RouteInfo? = wit
         val durSeconds = first.getDouble("duration")
         val geometry = first.getJSONObject("geometry")
 
+        val stepsList = mutableListOf<RouteStep>()
+        val legs = first.optJSONArray("legs")
+        if (legs != null && legs.length() > 0) {
+            val stepsArr = legs.getJSONObject(0).optJSONArray("steps")
+            if (stepsArr != null) {
+                for (i in 0 until stepsArr.length()) {
+                    val s = stepsArr.getJSONObject(i)
+                    val maneuver = s.getJSONObject("maneuver")
+                    val locArr = maneuver.getJSONArray("location")
+                    val type = maneuver.optString("type", "")
+                    val modifier = maneuver.optString("modifier", "")
+                    val street = s.optString("name", "")
+                    val stepDist = s.optDouble("distance", 0.0)
+                    stepsList.add(
+                        RouteStep(
+                            instruction = translateManeuver(type, modifier, street),
+                            distanceMeters = stepDist,
+                            location = LatLng(locArr.getDouble(1), locArr.getDouble(0)),
+                            streetName = street
+                        )
+                    )
+                }
+            }
+        }
+
         val distText = if (distMeters >= 1000) {
             String.format(Locale.US, "%.1f كم", distMeters / 1000.0)
         } else {
@@ -1375,8 +1877,37 @@ private suspend fun fetchOsrmRoute(start: LatLng, end: LatLng): RouteInfo? = wit
         val durText = "$mins دقيقة"
 
         val featureCollection = """{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":$geometry}]}"""
-        RouteInfo(distText, durText, featureCollection, end)
+        RouteInfo(distText, durText, featureCollection, end, targetName, stepsList)
     } catch (_: Exception) {
         null
+    }
+}
+
+private suspend fun searchPhotonPlaces(query: String, near: LatLng): List<SearchPlace> = withContext(Dispatchers.IO) {
+    try {
+        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+        val urlStr = "https://photon.komoot.io/api/?q=$encoded&lat=${near.latitude}&lon=${near.longitude}&limit=6"
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 8000
+            readTimeout = 8000
+        }
+        if (conn.responseCode != 200) return@withContext emptyList()
+        val body = conn.inputStream.bufferedReader().readText()
+        val features = JSONObject(body).optJSONArray("features") ?: return@withContext emptyList()
+        val out = mutableListOf<SearchPlace>()
+        for (i in 0 until features.length()) {
+            val f = features.getJSONObject(i)
+            val props = f.getJSONObject("properties")
+            val coords = f.getJSONObject("geometry").getJSONArray("coordinates")
+            val name = props.optString("name", props.optString("street", "مكان"))
+            val city = props.optString("city", props.optString("state", ""))
+            val country = props.optString("country", "")
+            val subtitle = listOf(city, country).filter { it.isNotBlank() }.joinToString(" • ")
+            out.add(SearchPlace(name, subtitle, LatLng(coords.getDouble(1), coords.getDouble(0))))
+        }
+        out
+    } catch (_: Exception) {
+        emptyList()
     }
 }
