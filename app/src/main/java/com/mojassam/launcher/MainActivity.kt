@@ -75,6 +75,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import btools.router.OsmNodeNamed
+import btools.router.RoutingContext
+import btools.router.RoutingEngine
 import org.json.JSONArray
 import org.json.JSONObject
 import org.maplibre.android.MapLibre
@@ -604,12 +607,14 @@ fun CarLauncherScreen() {
                     speakArabic("بدأ التوجيه. $first")
                 }
             } else {
-                val graph = offlineRoadGraph
-                val roadRoute = if (graph != null) {
+                val brouterRoute = withContext(Dispatchers.IO) {
+                    computeBRouterOfflineRoute(context, currentLocation, dest, label)
+                }
+                val roadRoute = brouterRoute ?: offlineRoadGraph?.let { graph ->
                     withContext(Dispatchers.Default) {
                         computeOfflineRoadRoute(graph, currentLocation, dest, label)
                     }
-                } else null
+                }
                 val chosenRoute = roadRoute ?: buildOfflineDirectRoute(currentLocation, dest, label)
                 activeRoute = chosenRoute
                 currentStepIndex = 0
@@ -619,7 +624,10 @@ fun CarLauncherScreen() {
                 followCar = true
                 if (!isReroute) {
                     val first = chosenRoute.steps.firstOrNull()?.instruction ?: "توجّه نحو وجهتك"
-                    if (roadRoute != null) {
+                    if (brouterRoute != null) {
+                        speakArabic("بدأ التوجيه أوفلاين بمحرك بي راوتر. $first")
+                        Toast.makeText(context, "مسار أوفلاين حقيقي (BRouter)", Toast.LENGTH_SHORT).show()
+                    } else if (roadRoute != null) {
                         speakArabic("بدأ التوجيه أوفلاين على الطريق. $first")
                         Toast.makeText(context, "تم رسم مسار أوفلاين على الشوارع", Toast.LENGTH_SHORT).show()
                     } else {
@@ -3251,4 +3259,125 @@ private fun computeOfflineRoadRoute(
     val distText = if (totalMeters >= 1000) String.format(Locale.US, "%.1f كم", totalMeters / 1000.0) else "${totalMeters.roundToInt()} م"
     val mins = (totalMeters / (32_000.0 / 60.0)).roundToInt().coerceAtLeast(1)
     return RouteInfo(distText, "$mins د أوفلاين", geoJson, end, targetName, steps)
+}
+
+
+private fun ensureBRouterData(context: Context): Pair<File, File>? {
+    return try {
+        val baseDir = File(context.filesDir, "brouter")
+        val segmentsDir = File(baseDir, "segments4")
+        val profilesDir = File(baseDir, "profiles2")
+        segmentsDir.mkdirs()
+        profilesDir.mkdirs()
+
+        // Copy car-fast.brf profile once
+        val profileFile = File(profilesDir, "car-fast.brf")
+        if (!profileFile.exists() || profileFile.length() < 100L) {
+            context.assets.open("brouter/profiles2/car-fast.brf").use { input ->
+                profileFile.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+
+        // Copy all bundled .rd5 routing segments once
+        val assetSegments = context.assets.list("brouter/segments4") ?: emptyArray()
+        var copiedAny = false
+        for (name in assetSegments) {
+            if (!name.endsWith(".rd5")) continue
+            val outFile = File(segmentsDir, name)
+            if (!outFile.exists() || outFile.length() < 1024L) {
+                context.assets.open("brouter/segments4/$name").use { input ->
+                    outFile.outputStream().use { output -> input.copyTo(output) }
+                }
+            }
+            if (outFile.exists() && outFile.length() > 1024L) copiedAny = true
+        }
+        val existingRd5 = segmentsDir.listFiles()?.any { it.name.endsWith(".rd5") && it.length() > 1024L } == true
+        if ((copiedAny || existingRd5) && profileFile.exists()) {
+            Pair(segmentsDir, profileFile)
+        } else {
+            null
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun computeBRouterOfflineRoute(
+    context: Context,
+    start: LatLng,
+    end: LatLng,
+    targetName: String
+): RouteInfo? {
+    return try {
+        val (segmentsDir, profileFile) = ensureBRouterData(context) ?: return null
+
+        val from = OsmNodeNamed().apply {
+            name = "from"
+            ilon = ((start.longitude + 180.0) * 1_000_000.0 + 0.5).toInt()
+            ilat = ((start.latitude + 90.0) * 1_000_000.0 + 0.5).toInt()
+        }
+        val to = OsmNodeNamed().apply {
+            name = "to"
+            ilon = ((end.longitude + 180.0) * 1_000_000.0 + 0.5).toInt()
+            ilat = ((end.latitude + 90.0) * 1_000_000.0 + 0.5).toInt()
+        }
+
+        val rc = RoutingContext()
+        rc.localFunction = profileFile.absolutePath
+        rc.carMode = true
+
+        val re = RoutingEngine(null, null, segmentsDir, listOf(from, to), rc, 0)
+        re.quite = true
+        re.doRun(15_000L)
+
+        val track = re.foundTrack ?: return null
+        val nodes = track.nodes ?: return null
+        if (nodes.size < 2) return null
+
+        val coordsList = ArrayList<LatLng>(nodes.size + 2)
+        for (node in nodes) {
+            val lon = node.iLon / 1_000_000.0 - 180.0
+            val lat = node.iLat / 1_000_000.0 - 90.0
+            coordsList.add(LatLng(lat, lon))
+        }
+
+        var totalMeters = 0.0
+        for (i in 0 until coordsList.lastIndex) {
+            totalMeters += haversineMeters(coordsList[i], coordsList[i + 1])
+        }
+
+        val steps = mutableListOf<RouteStep>()
+        val firstDir = arabicDirection(computeBearingDeg(coordsList[0], coordsList[1]))
+        steps.add(RouteStep("ابدأ التحرك نحو $firstDir (BRouter)", totalMeters, coordsList[0], targetName))
+        var accumDist = 0.0
+        var prevBearing = computeBearingDeg(coordsList[0], coordsList[1])
+        for (i in 1 until coordsList.lastIndex) {
+            val segDist = haversineMeters(coordsList[i], coordsList[i + 1])
+            accumDist += segDist
+            val brg = computeBearingDeg(coordsList[i], coordsList[i + 1])
+            val turn = ((brg - prevBearing + 540.0) % 360.0) - 180.0
+            if (abs(turn) > 40.0 && accumDist > 55.0) {
+                val inst = when {
+                    turn > 135.0 || turn < -135.0 -> "ارجع يو تيرن"
+                    turn > 40.0 -> "انعطف يميناً"
+                    else -> "انعطف يساراً"
+                }
+                steps.add(RouteStep(inst, accumDist, coordsList[i], ""))
+                accumDist = 0.0
+                prevBearing = brg
+            } else if (segDist > 18.0) {
+                prevBearing = brg
+            }
+        }
+        steps.add(RouteStep("وصلت إلى $targetName", 0.0, end, targetName))
+
+        val coordsJson = coordsList.joinToString(",") { "[${it.longitude},${it.latitude}]" }
+        val geoJson = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{},\"geometry\":{\"type\":\"LineString\",\"coordinates\":[$coordsJson]}}]}"
+        val distText = if (totalMeters >= 1000) String.format(Locale.US, "%.1f كم", totalMeters / 1000.0) else "${totalMeters.roundToInt()} م"
+        val estSeconds = track.nodes.lastOrNull()?.time?.toDouble() ?: (totalMeters / (36_000.0 / 3600.0))
+        val mins = (estSeconds / 60.0).roundToInt().coerceAtLeast(1)
+        RouteInfo(distText, "$mins د BRouter", geoJson, end, targetName, steps)
+    } catch (_: Exception) {
+        null
+    }
 }
