@@ -2823,7 +2823,8 @@ private fun buildOfflineVectorStyleJson(mbtilesPath: String, isNight: Boolean, w
     val labelHalo = if (isNight) "#0f172a" else "#ffffff"
 
     val glyphsLine = if (withLabels) {
-        ""glyphs": "asset://fonts/{fontstack}/{range}.pbf","
+        """ "glyphs": "asset://fonts/{fontstack}/{range}.pbf", """.trim()
+
     } else {
         ""
     }
