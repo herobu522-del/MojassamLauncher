@@ -15,6 +15,8 @@ import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -73,11 +75,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
+import org.maplibre.android.geometry.LatLngBounds
+import org.maplibre.android.offline.OfflineManager
+import org.maplibre.android.offline.OfflineRegion
+import org.maplibre.android.offline.OfflineRegionError
+import org.maplibre.android.offline.OfflineRegionStatus
+import org.maplibre.android.offline.OfflineTilePyramidRegionDefinition
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
@@ -181,8 +190,19 @@ data class RouteInfo(
 data class SearchPlace(
     val name: String,
     val subtitle: String,
-    val latLng: LatLng
+    val latLng: LatLng,
+    val category: String = ""
 )
+
+enum class QuickCategory(val label: String, val query: String, val icon: ImageVector) {
+    RESTAURANTS("مطاعم", "restaurant", Icons.Default.Restaurant),
+    HOTELS("فنادق", "hotel", Icons.Default.Hotel),
+    GAS("بنزينات", "gas station", Icons.Default.LocalGasStation),
+    PHARMACY("صيدليات", "pharmacy", Icons.Default.LocalPharmacy),
+    ATM("ATM", "atm", Icons.Default.AttachMoney),
+    CAFES("كافيهات", "cafe", Icons.Default.LocalCafe),
+    HOSPITALS("مستشفيات", "hospital", Icons.Default.LocalHospital)
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -209,6 +229,7 @@ fun CarLauncherScreen() {
 
     val travelDuaText = "سبحان الذي سخر لنا هذا وما كنا له مقرنين، وإنا إلى ربنا لمنقلبون. اللهم إنا نسألك في سفرنا هذا البر والتقوى، ومن العمل ما ترضى."
     var duaEnabled by remember { mutableStateOf(prefs.getBoolean("dua_enabled", true)) }
+    var voiceMuted by remember { mutableStateOf(prefs.getBoolean("voice_muted", false)) }
     var duaSpokenThisLaunch by remember { mutableStateOf(false) }
     var showDuaBanner by remember { mutableStateOf(false) }
 
@@ -248,7 +269,8 @@ fun CarLauncherScreen() {
         }
     }
 
-    fun speakArabic(text: String) {
+    fun speakArabic(text: String, ignoreMute: Boolean = false) {
+        if (voiceMuted && !ignoreMute) return
         if (ttsReady && text.isNotBlank()) {
             try {
                 tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "mojassam_nav")
@@ -392,6 +414,18 @@ fun CarLauncherScreen() {
     var showAppsDrawer by remember { mutableStateOf(false) }
     var showRecentDialog by remember { mutableStateOf(false) }
     var showSearchDialog by remember { mutableStateOf(false) }
+    var searchInitialQuery by remember { mutableStateOf("") }
+    var searchInitialResults by remember { mutableStateOf<List<SearchPlace>>(emptyList()) }
+    var offlinePlaces by remember { mutableStateOf((loadOfflinePlaces(prefs) + defaultCairoGizaPlaces()).distinctBy { it.name }) }
+    LaunchedEffect(Unit) {
+        val assetPlaces = withContext(Dispatchers.IO) { loadBundledPlacesFromAssets(context) }
+        if (assetPlaces.isNotEmpty()) {
+            offlinePlaces = (offlinePlaces + assetPlaces).distinctBy { "${it.name}|${(it.latLng.latitude * 1000).roundToInt()}|${(it.latLng.longitude * 1000).roundToInt()}" }
+        }
+    }
+    var offlineDownloading by remember { mutableStateOf(false) }
+    var offlineProgress by remember { mutableStateOf(0) }
+    var offlineStatusText by remember { mutableStateOf(prefs.getString("offline_status", "لم يتم تحميل خريطة أوفلاين بعد") ?: "لم يتم تحميل خريطة أوفلاين بعد") }
     var isPlayingMock by remember { mutableStateOf(false) }
 
     val maxVol = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
@@ -421,7 +455,7 @@ fun CarLauncherScreen() {
     }
 
     val isNight = when (themeMode) {
-        ThemeMode.AUTO -> if (skin == LauncherSkin.CLASSIC_LIGHT) false else if (skin != LauncherSkin.MOJASSAM_3D) skin.isDark else autoIsNight
+        ThemeMode.AUTO -> autoIsNight
         ThemeMode.DAY -> false
         ThemeMode.NIGHT -> true
     }
@@ -442,18 +476,97 @@ fun CarLauncherScreen() {
             .putString("car_marker_style", carMarkerStyle.name)
             .putString("car_marker_color", carMarkerColor.name)
             .putBoolean("dua_enabled", duaEnabled)
+            .putBoolean("voice_muted", voiceMuted)
             .apply()
+    }
+
+    fun cachePlaces(newPlaces: List<SearchPlace>, category: String = "") {
+        if (newPlaces.isEmpty()) return
+        val tagged = newPlaces.map { if (category.isNotBlank() && it.category.isBlank()) it.copy(category = category) else it }
+        val merged = (tagged + offlinePlaces).distinctBy { "${it.name}|${(it.latLng.latitude * 1000).roundToInt()}|${(it.latLng.longitude * 1000).roundToInt()}" }.take(120)
+        offlinePlaces = merged
+        saveOfflinePlaces(prefs, merged)
+    }
+
+    fun downloadOfflineArea() {
+        if (offlineDownloading) return
+        offlineDownloading = true
+        offlineProgress = 0
+        offlineStatusText = "جاري تجهيز تحميل المنطقة..."
+        val styleUrl = if (isNight) "https://tiles.openfreemap.org/styles/dark" else "https://tiles.openfreemap.org/styles/liberty"
+        val delta = 0.135 // ~15 km radius
+        val bounds = LatLngBounds.Builder()
+            .include(LatLng(currentLocation.latitude - delta, currentLocation.longitude - delta))
+            .include(LatLng(currentLocation.latitude + delta, currentLocation.longitude + delta))
+            .build()
+        val def = OfflineTilePyramidRegionDefinition(
+            styleUrl,
+            bounds,
+            10.0,
+            15.5,
+            context.resources.displayMetrics.density
+        )
+        val metadata = JSONObject()
+            .put("name", "my_area")
+            .put("lat", currentLocation.latitude)
+            .put("lng", currentLocation.longitude)
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        OfflineManager.getInstance(context).createOfflineRegion(
+            def,
+            metadata,
+            object : OfflineManager.CreateOfflineRegionCallback {
+                override fun onCreate(offlineRegion: OfflineRegion) {
+                    offlineRegion.setObserver(object : OfflineRegion.OfflineRegionObserver {
+                        override fun onStatusChanged(status: OfflineRegionStatus) {
+                            val pct = if (status.requiredResourceCount > 0) {
+                                ((status.completedResourceCount.toDouble() / status.requiredResourceCount.toDouble()) * 100.0).roundToInt().coerceIn(0, 100)
+                            } else 0
+                            offlineProgress = pct
+                            if (status.isComplete) {
+                                offlineDownloading = false
+                                offlineProgress = 100
+                                offlineStatusText = "تم تحميل خريطة منطقتك أوفلاين (15 كم)"
+                                prefs.edit().putString("offline_status", offlineStatusText).apply()
+                                offlineRegion.setDownloadState(OfflineRegion.STATE_INACTIVE)
+                                Toast.makeText(context, "اكتمل تحميل الخريطة أوفلاين", Toast.LENGTH_LONG).show()
+                            } else {
+                                offlineStatusText = "جاري التحميل... $pct%"
+                            }
+                        }
+
+                        override fun onError(error: OfflineRegionError) {
+                            offlineDownloading = false
+                            offlineStatusText = "تعذّر إكمال التحميل: تأكد من الإنترنت"
+                        }
+
+                        override fun mapboxTileCountLimitExceeded(limit: Long) {
+                            offlineDownloading = false
+                            offlineStatusText = "المنطقة كبيرة جداً، تم بلوغ الحد ($limit)"
+                        }
+                    })
+                    offlineRegion.setDownloadState(OfflineRegion.STATE_ACTIVE)
+                }
+
+                override fun onError(error: String) {
+                    offlineDownloading = false
+                    offlineStatusText = "تعذّر بدء التحميل أوفلاين"
+                }
+            }
+        )
     }
 
     fun saveHome(loc: LatLng) {
         homeLatLng = loc
         prefs.edit().putFloat("home_lat", loc.latitude.toFloat()).putFloat("home_lng", loc.longitude.toFloat()).apply()
+        cachePlaces(listOf(SearchPlace("البيت", "موقع محفوظ", loc, "saved")))
         Toast.makeText(context, "تم حفظ موقع البيت", Toast.LENGTH_SHORT).show()
     }
 
     fun saveWork(loc: LatLng) {
         workLatLng = loc
         prefs.edit().putFloat("work_lat", loc.latitude.toFloat()).putFloat("work_lng", loc.longitude.toFloat()).apply()
+        cachePlaces(listOf(SearchPlace("العمل", "موقع محفوظ", loc, "saved")))
         Toast.makeText(context, "تم حفظ موقع العمل", Toast.LENGTH_SHORT).show()
     }
 
@@ -475,8 +588,19 @@ fun CarLauncherScreen() {
                     val first = result.steps.firstOrNull()?.instruction ?: "ابدأ التحرك"
                     speakArabic("بدأ التوجيه. $first")
                 }
-            } else if (!isReroute) {
-                Toast.makeText(context, "تأكد من الإنترنت لحساب المسار", Toast.LENGTH_SHORT).show()
+            } else {
+                val offlineRoute = buildOfflineDirectRoute(currentLocation, dest, label)
+                activeRoute = offlineRoute
+                currentStepIndex = 0
+                lastSpokenKey = ""
+                selectedPin = null
+                wallpaperMode = WallpaperMode.MAP
+                followCar = true
+                if (!isReroute) {
+                    val first = offlineRoute.steps.firstOrNull()?.instruction ?: "توجّه نحو وجهتك"
+                    speakArabic("لا يوجد إنترنت، تم رسم مسار مباشر أوفلاين. $first")
+                    Toast.makeText(context, "وضع أوفلاين: تم رسم مسار مباشر للمكان", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -503,7 +627,9 @@ fun CarLauncherScreen() {
         if (spokenQuery.isNotBlank()) {
             Toast.makeText(context, "جاري البحث عن: $spokenQuery", Toast.LENGTH_SHORT).show()
             scope.launch {
-                val results = searchPhotonPlaces(spokenQuery, currentLocation)
+                val onlineResults = searchPhotonPlaces(spokenQuery, currentLocation)
+                if (onlineResults.isNotEmpty()) cachePlaces(onlineResults)
+                val results = if (onlineResults.isNotEmpty()) onlineResults else filterOfflinePlaces(offlinePlaces, spokenQuery)
                 val first = results.firstOrNull()
                 if (first != null) {
                     wallpaperMode = WallpaperMode.MAP
@@ -677,7 +803,7 @@ fun CarLauncherScreen() {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(wallpaperBrush(wallpaperMode, skin))
+                        .background(wallpaperBrush(wallpaperMode, skin, isNight))
                 )
             }
         }
@@ -689,7 +815,7 @@ fun CarLauncherScreen() {
                 .padding(start = 18.dp, top = 12.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
-            val darkTextOnBg = !isNight && (wallpaperMode == WallpaperMode.MAP || skin == LauncherSkin.CLASSIC_LIGHT)
+            val darkTextOnBg = !isNight && (wallpaperMode == WallpaperMode.MAP || wallpaperMode == WallpaperMode.SKIN_BG)
             val heroColor = if (darkTextOnBg) Color(0xFF0F172A) else Color.White
             Text(
                 text = currentClock,
@@ -879,33 +1005,135 @@ fun CarLauncherScreen() {
                     }
 
                     if (activeRoute != null) {
-                        TextButton(
-                            onClick = { activeRoute = null },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
-                        ) {
-                            Text("إلغاء", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = {
+                                    voiceMuted = !voiceMuted
+                                    if (voiceMuted) runCatching { tts.stop() }
+                                    persist()
+                                },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (voiceMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                                    contentDescription = if (voiceMuted) "تشغيل الصوت" else "كتم الصوت",
+                                    tint = if (voiceMuted) Color(0xFFFCA5A5) else Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    val target = activeRoute?.target ?: return@IconButton
+                                    val name = activeRoute?.targetName ?: "الوجهة"
+                                    openOfflineNavApp(context, currentLocation, target, name)
+                                },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Directions,
+                                    contentDescription = "فتح في Organic Maps / OsmAnd",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            TextButton(
+                                onClick = { activeRoute = null },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                            ) {
+                                Text("إلغاء", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                            }
                         }
                     } else if (selectedPin != null) {
-                        Button(
-                            onClick = {
-                                val dest = selectedPin ?: return@Button
-                                startNavigationTo(dest, selectedPinName)
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = accentColor),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                            modifier = Modifier.height(30.dp),
-                            enabled = !routeLoading
-                        ) {
-                            Text("روح له", fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            IconButton(
+                                onClick = {
+                                    val dest = selectedPin ?: return@IconButton
+                                    openOfflineNavApp(context, currentLocation, dest, selectedPinName)
+                                },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(Icons.Default.Directions, contentDescription = "خرائط أوفلاين", tint = Color.White, modifier = Modifier.size(18.dp))
+                            }
+                            Button(
+                                onClick = {
+                                    val dest = selectedPin ?: return@Button
+                                    startNavigationTo(dest, selectedPinName)
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = accentColor),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp),
+                                enabled = !routeLoading
+                            ) {
+                                Text("روح له", fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
+                            }
                         }
                     } else {
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = {
+                                    voiceMuted = !voiceMuted
+                                    if (voiceMuted) runCatching { tts.stop() }
+                                    persist()
+                                },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (voiceMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                                    contentDescription = if (voiceMuted) "تشغيل الصوت" else "كتم الصوت",
+                                    tint = if (voiceMuted) Color(0xFFFCA5A5) else Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                             IconButton(onClick = { launchVoiceSearch() }, modifier = Modifier.size(30.dp)) {
                                 Icon(Icons.Default.Mic, contentDescription = "بحث صوتي", tint = Color.White, modifier = Modifier.size(18.dp))
                             }
                             IconButton(onClick = { showSearchDialog = true }, modifier = Modifier.size(30.dp)) {
                                 Icon(Icons.Default.Search, contentDescription = "بحث", tint = Color.White, modifier = Modifier.size(18.dp))
                             }
+                        }
+                    }
+                }
+            }
+
+            // QUICK CATEGORY PILLS BAR (matching Maps pill style)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                QuickCategory.entries.forEach { cat ->
+                    val pillBg = if (isNight) Color(0xE61E293B) else Color(0xF5FFFFFF)
+                    val pillContent = if (isNight) Color(0xFFF8FAFC) else Color(0xFF1F2937)
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = pillBg,
+                        shadowElevation = 3.dp,
+                        modifier = Modifier
+                            .border(1.dp, if (isNight) Color(0x4494A3B8) else Color(0x22000000), RoundedCornerShape(50))
+                            .clickable {
+                                searchInitialQuery = cat.label
+                                scope.launch {
+                                    val online = searchPhotonPlaces(cat.query, currentLocation)
+                                        .map { it.copy(category = cat.name) }
+                                    if (online.isNotEmpty()) {
+                                        cachePlaces(online, cat.name)
+                                        searchInitialResults = online
+                                    } else {
+                                        searchInitialResults = filterOfflinePlaces(offlinePlaces, cat.label, cat.name)
+                                        Toast.makeText(context, "أوفلاين: عرض الأماكن المحفوظة", Toast.LENGTH_SHORT).show()
+                                    }
+                                    showSearchDialog = true
+                                }
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(cat.icon, contentDescription = cat.label, tint = pillContent, modifier = Modifier.size(14.dp))
+                            Text(cat.label, color = pillContent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                         }
                     }
                 }
@@ -1299,7 +1527,15 @@ fun CarLauncherScreen() {
         if (showSearchDialog) {
             PlaceSearchDialog(
                 nearLocation = currentLocation,
-                onDismiss = { showSearchDialog = false },
+                initialQuery = searchInitialQuery,
+                initialResults = searchInitialResults,
+                offlinePlaces = offlinePlaces,
+                onCacheResults = { cachePlaces(it) },
+                onDismiss = {
+                    showSearchDialog = false
+                    searchInitialQuery = ""
+                    searchInitialResults = emptyList()
+                },
                 onSelectPlace = { place ->
                     showSearchDialog = false
                     wallpaperMode = WallpaperMode.MAP
@@ -1333,7 +1569,7 @@ fun CarLauncherScreen() {
                 onCarStyleChange = { carMarkerStyle = it; persist() },
                 onCarColorChange = { carMarkerColor = it; persist() },
                 onDuaEnabledChange = { duaEnabled = it; persist() },
-                onReplayDua = { showDuaBanner = true; speakArabic(travelDuaText) },
+                onReplayDua = { showDuaBanner = true; speakArabic(travelDuaText, ignoreMute = true) },
                 onThemeModeChange = { themeMode = it; persist() },
                 onWallpaperChange = {
                     if (it == WallpaperMode.CUSTOM && customWpBitmap == null) {
@@ -1346,6 +1582,11 @@ fun CarLauncherScreen() {
                 onPickCustomPhoto = { imagePicker.launch("image/*") },
                 onIconThemeChange = { iconTheme = it; persist() },
                 onSpeedLimitChange = { speedLimit = it; persist() },
+                offlineDownloading = offlineDownloading,
+                offlineProgress = offlineProgress,
+                offlineStatusText = offlineStatusText,
+                offlinePlacesCount = offlinePlaces.size,
+                onDownloadOfflineArea = { downloadOfflineArea() },
                 onSaveHomeHere = { saveHome(selectedPin ?: currentLocation) },
                 onSaveWorkHere = { saveWork(selectedPin ?: currentLocation) }
             )
@@ -1493,10 +1734,20 @@ fun Real3DMapView(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(styleUrl, mapRef) {
+    val bundledMbtilesPath = remember { prepareBundledMbtiles(context) }
+
+    LaunchedEffect(styleUrl, mapRef, isNight) {
         val map = mapRef ?: return@LaunchedEffect
-        map.setStyle(Style.Builder().fromUri(styleUrl)) { style ->
-            add3DBuildingsLayer(style, isNight)
+        val online = isNetworkAvailable(context)
+        val styleBuilder = if (!online && bundledMbtilesPath != null) {
+            Style.Builder().fromJson(buildOfflineVectorStyleJson(bundledMbtilesPath, isNight))
+        } else {
+            Style.Builder().fromUri(styleUrl)
+        }
+        map.setStyle(styleBuilder) { style ->
+            if (online) {
+                add3DBuildingsLayer(style, isNight)
+            }
             setupDynamicLayers(style, carArrowBmp, redPinBmp, carLocation, carBearing, selectedPin, activeRouteGeoJson)
             loadedStyle = style
         }
@@ -1796,19 +2047,26 @@ fun DockButton(
 @Composable
 fun PlaceSearchDialog(
     nearLocation: LatLng,
+    initialQuery: String = "",
+    initialResults: List<SearchPlace> = emptyList(),
+    offlinePlaces: List<SearchPlace> = emptyList(),
+    onCacheResults: (List<SearchPlace>) -> Unit = {},
     onDismiss: () -> Unit,
     onSelectPlace: (SearchPlace) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    var query by remember { mutableStateOf("") }
-    var results by remember { mutableStateOf<List<SearchPlace>>(emptyList()) }
+    var query by remember(initialQuery) { mutableStateOf(initialQuery) }
+    var results by remember(initialResults) {
+        mutableStateOf(if (initialResults.isNotEmpty()) initialResults else offlinePlaces.take(10))
+    }
     var loading by remember { mutableStateOf(false) }
+    var showingOffline by remember(initialResults) { mutableStateOf(initialResults.isEmpty() && offlinePlaces.isNotEmpty()) }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
             shape = RoundedCornerShape(24.dp),
             color = Color(0xFF0F172A),
-            modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp).border(1.dp, Color(0x3394A3B8), RoundedCornerShape(24.dp))
+            modifier = Modifier.fillMaxWidth().heightIn(max = 440.dp).border(1.dp, Color(0x3394A3B8), RoundedCornerShape(24.dp))
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -1827,13 +2085,35 @@ fun PlaceSearchDialog(
                         onClick = {
                             if (query.isBlank()) return@Button
                             loading = true
+                            showingOffline = false
                             scope.launch {
-                                results = searchPhotonPlaces(query, nearLocation)
+                                val online = searchPhotonPlaces(query, nearLocation)
+                                if (online.isNotEmpty()) {
+                                    onCacheResults(online)
+                                    results = online
+                                } else {
+                                    results = filterOfflinePlaces(offlinePlaces, query)
+                                    showingOffline = true
+                                }
                                 loading = false
                             }
                         },
                         enabled = !loading
                     ) { Text(if (loading) "..." else "بحث") }
+                }
+                if (query.isNotBlank()) {
+                    val ctx = LocalContext.current
+                    OutlinedButton(
+                        onClick = { openOfflineNavSearch(ctx, query) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Directions, contentDescription = null, tint = Color(0xFF34D399), modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("مسار أوفلاين عبر Organic Maps / OsmAnd", color = Color(0xFF34D399), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                if (showingOffline) {
+                    Text("أماكن محفوظة (تعمل بدون إنترنت):", color = Color(0xFF34D399), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                 }
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(results) { place ->
@@ -1846,6 +2126,11 @@ fun PlaceSearchDialog(
                                 Text(place.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                 if (place.subtitle.isNotBlank()) Text(place.subtitle, color = Color(0xFF94A3B8), fontSize = 11.sp)
                             }
+                        }
+                    }
+                    if (!loading && results.isEmpty()) {
+                        item {
+                            Text("مفيش نتائج محفوظة — جرّب مع إنترنت أول مرة علشان يتخزن تلقائي", color = Color(0xFF94A3B8), fontSize = 11.sp)
                         }
                     }
                 }
@@ -1874,6 +2159,11 @@ fun SettingsDialog(
     onDuaEnabledChange: (Boolean) -> Unit,
     onReplayDua: () -> Unit,
     onSpeedLimitChange: (Int) -> Unit,
+    offlineDownloading: Boolean = false,
+    offlineProgress: Int = 0,
+    offlineStatusText: String = "",
+    offlinePlacesCount: Int = 0,
+    onDownloadOfflineArea: () -> Unit = {},
     onSaveHomeHere: () -> Unit,
     onSaveWorkHere: () -> Unit
 ) {
@@ -1952,6 +2242,32 @@ fun SettingsDialog(
                                 label = { Text(if (lim == 0) "إيقاف" else "$lim", fontSize = 11.sp) }
                             )
                         }
+                    }
+                }
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("الخريطة والأماكن أوفلاين (بدون إنترنت)", color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Button(
+                            onClick = onDownloadOfflineArea,
+                            enabled = !offlineDownloading,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (offlineDownloading) "جاري تحميل الخريطة... $offlineProgress%" else "تحميل خريطة منطقتك أوفلاين (15 كم)",
+                                fontSize = 12.sp
+                            )
+                        }
+                        if (offlineDownloading) {
+                            LinearProgressIndicator(
+                                progress = { offlineProgress / 100f },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        Text(
+                            text = "$offlineStatusText • أماكن محفوظة: $offlinePlacesCount",
+                            color = Color(0xFF34D399),
+                            fontSize = 11.sp
+                        )
                     }
                 }
                 item {
@@ -2083,12 +2399,29 @@ fun RecentAppsDialog(
     }
 }
 
-private fun wallpaperBrush(mode: WallpaperMode, skin: LauncherSkin): Brush = when (mode) {
-    WallpaperMode.SKIN_BG -> Brush.linearGradient(listOf(skin.bgTop, skin.bgBottom))
-    WallpaperMode.DESERT -> Brush.verticalGradient(listOf(Color(0xFF1E293B), Color(0xFFB45309), Color(0xFF29180C)))
-    WallpaperMode.SUNSET -> Brush.verticalGradient(listOf(Color(0xFF312E81), Color(0xFFBE123C), Color(0xFFEA580C), Color(0xFF0C1F38)))
-    WallpaperMode.AURORA -> Brush.verticalGradient(listOf(Color(0xFF020617), Color(0xFF065F46), Color(0xFF022C22)))
-    else -> Brush.linearGradient(listOf(skin.bgTop, skin.bgBottom))
+private fun wallpaperBrush(mode: WallpaperMode, skin: LauncherSkin, isNight: Boolean): Brush = when (mode) {
+    WallpaperMode.SKIN_BG -> if (isNight) {
+        Brush.linearGradient(listOf(skin.bgTop, skin.bgBottom))
+    } else {
+        Brush.linearGradient(listOf(Color(0xFFF8FAFC), skin.accent.copy(alpha = 0.24f), Color(0xFFE2E8F0)))
+    }
+    WallpaperMode.DESERT -> Brush.verticalGradient(
+        if (isNight) listOf(Color(0xFF1E293B), Color(0xFFB45309), Color(0xFF29180C))
+        else listOf(Color(0xFFFEF3C7), Color(0xFFF59E0B), Color(0xFFFDE68A))
+    )
+    WallpaperMode.SUNSET -> Brush.verticalGradient(
+        if (isNight) listOf(Color(0xFF312E81), Color(0xFFBE123C), Color(0xFFEA580C), Color(0xFF0C1F38))
+        else listOf(Color(0xFFFFEDD5), Color(0xFFFB923C), Color(0xFFF43F5E))
+    )
+    WallpaperMode.AURORA -> Brush.verticalGradient(
+        if (isNight) listOf(Color(0xFF020617), Color(0xFF065F46), Color(0xFF022C22))
+        else listOf(Color(0xFFECFDF5), Color(0xFF6EE7B7), Color(0xFFBAE6FD))
+    )
+    else -> if (isNight) {
+        Brush.linearGradient(listOf(skin.bgTop, skin.bgBottom))
+    } else {
+        Brush.linearGradient(listOf(Color(0xFFF8FAFC), Color(0xFFE2E8F0)))
+    }
 }
 
 private fun safeLaunch(context: Context, intent: Intent) {
@@ -2259,4 +2592,288 @@ private suspend fun searchPhotonPlaces(query: String, near: LatLng): List<Search
     } catch (_: Exception) {
         emptyList()
     }
+}
+
+
+private fun loadOfflinePlaces(prefs: android.content.SharedPreferences): List<SearchPlace> {
+    return try {
+        val raw = prefs.getString("offline_places_json", "[]") ?: "[]"
+        val arr = JSONArray(raw)
+        val out = mutableListOf<SearchPlace>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            out.add(
+                SearchPlace(
+                    name = o.optString("name", "مكان"),
+                    subtitle = o.optString("subtitle", ""),
+                    latLng = LatLng(o.getDouble("lat"), o.getDouble("lng")),
+                    category = o.optString("category", "")
+                )
+            )
+        }
+        out
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+private fun saveOfflinePlaces(prefs: android.content.SharedPreferences, places: List<SearchPlace>) {
+    try {
+        val arr = JSONArray()
+        places.take(120).forEach { p ->
+            arr.put(
+                JSONObject()
+                    .put("name", p.name)
+                    .put("subtitle", p.subtitle)
+                    .put("lat", p.latLng.latitude)
+                    .put("lng", p.latLng.longitude)
+                    .put("category", p.category)
+            )
+        }
+        prefs.edit().putString("offline_places_json", arr.toString()).apply()
+    } catch (_: Exception) {}
+}
+
+private fun filterOfflinePlaces(places: List<SearchPlace>, query: String, category: String = ""): List<SearchPlace> {
+    val q = query.trim().lowercase(Locale.getDefault())
+    return places.filter { p ->
+        val catMatch = category.isNotBlank() && p.category.equals(category, ignoreCase = true)
+        val textMatch = q.isNotBlank() && (
+            p.name.lowercase(Locale.getDefault()).contains(q) ||
+                p.subtitle.lowercase(Locale.getDefault()).contains(q)
+            )
+        catMatch || textMatch
+    }.ifEmpty { places.take(15) }
+}
+
+private fun arabicDirection(bearingDeg: Double): String {
+    val b = ((bearingDeg % 360.0) + 360.0) % 360.0
+    return when {
+        b < 22.5 || b >= 337.5 -> "الشمال"
+        b < 67.5 -> "الشمال الشرقي"
+        b < 112.5 -> "الشرق"
+        b < 157.5 -> "الجنوب الشرقي"
+        b < 202.5 -> "الجنوب"
+        b < 247.5 -> "الجنوب الغربي"
+        b < 292.5 -> "الغرب"
+        else -> "الشمال الغربي"
+    }
+}
+
+private fun computeBearingDeg(start: LatLng, end: LatLng): Double {
+    val lat1 = Math.toRadians(start.latitude)
+    val lat2 = Math.toRadians(end.latitude)
+    val dLon = Math.toRadians(end.longitude - start.longitude)
+    val y = sin(dLon) * cos(lat2)
+    val x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon)
+    return Math.toDegrees(atan2(y, x))
+}
+
+private fun buildOfflineDirectRoute(start: LatLng, end: LatLng, targetName: String): RouteInfo {
+    val distMeters = haversineMeters(start, end)
+    val dir = arabicDirection(computeBearingDeg(start, end))
+    val distText = if (distMeters >= 1000) String.format(Locale.US, "%.1f كم", distMeters / 1000.0) else "${distMeters.roundToInt()} م"
+    val mins = (distMeters / (35_000.0 / 60.0)).roundToInt().coerceAtLeast(1)
+    val geoJson = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{},\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[${start.longitude},${start.latitude}],[${end.longitude},${end.latitude}]]}}]}"
+    val steps = listOf(
+        RouteStep(
+            instruction = "توجّه نحو $dir (أوفلاين - خط مباشر)",
+            distanceMeters = distMeters,
+            location = start,
+            streetName = targetName
+        ),
+        RouteStep(
+            instruction = "وصلت إلى $targetName",
+            distanceMeters = 0.0,
+            location = end,
+            streetName = targetName
+        )
+    )
+    return RouteInfo(distText, "$mins د تقر.", geoJson, end, targetName, steps)
+}
+
+
+private fun isNetworkAvailable(context: Context): Boolean {
+    return try {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    } catch (_: SecurityException) {
+        true
+    } catch (_: Exception) {
+        true
+    }
+}
+
+private fun prepareBundledMbtiles(context: Context): String? {
+    return try {
+        val assetName = "cairo_giza.mbtiles"
+        val outFile = File(context.filesDir, assetName)
+        if (outFile.exists() && outFile.length() > 1024) {
+            return outFile.absolutePath
+        }
+        context.assets.open(assetName).use { input ->
+            outFile.outputStream().use { output ->
+                input.copyTo(output)
+            }
+        }
+        if (outFile.exists() && outFile.length() > 1024) outFile.absolutePath else null
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun buildOfflineVectorStyleJson(mbtilesPath: String, isNight: Boolean): String {
+    val bg = if (isNight) "#0f172a" else "#eef2f6"
+    val landColor = if (isNight) "#11221e" else "#d9f0dc"
+    val siteColor = if (isNight) "#1e293b" else "#e2e8f0"
+    val water = if (isNight) "#1e3a5f" else "#93c5fd"
+    val building = if (isNight) "#1e293b" else "#cbd5e1"
+    val roadMinor = if (isNight) "#334155" else "#ffffff"
+    val roadMid = if (isNight) "#475569" else "#fde68a"
+    val roadMajor = if (isNight) "#64748b" else "#f59e0b"
+    return """
+    {
+      "version": 8,
+      "name": "Mojassam Offline Cairo/Giza Shortbread",
+      "sources": {
+        "offline_cairo": {
+          "type": "vector",
+          "url": "mbtiles://$mbtilesPath"
+        }
+      },
+      "layers": [
+        { "id": "bg", "type": "background", "paint": { "background-color": "$bg" } },
+        { "id": "land_green", "type": "fill", "source": "offline_cairo", "source-layer": "land", "filter": ["in", "kind", "forest", "park", "grass", "recreation_ground", "village_green", "meadow"], "paint": { "fill-color": "$landColor" } },
+        { "id": "sites", "type": "fill", "source": "offline_cairo", "source-layer": "sites", "paint": { "fill-color": "$siteColor", "fill-opacity": 0.65 } },
+        { "id": "water_polygons", "type": "fill", "source": "offline_cairo", "source-layer": "water_polygons", "paint": { "fill-color": "$water" } },
+        { "id": "water_lines", "type": "line", "source": "offline_cairo", "source-layer": "water_lines", "paint": { "line-color": "$water", "line-width": 2.0 } },
+        { "id": "buildings_3d", "type": "fill-extrusion", "source": "offline_cairo", "source-layer": "buildings", "minzoom": 13, "paint": { "fill-extrusion-color": "$building", "fill-extrusion-height": 12, "fill-extrusion-opacity": 0.85 } },
+        { "id": "streets_minor", "type": "line", "source": "offline_cairo", "source-layer": "streets", "filter": ["in", "kind", "service", "residential", "living_street", "unclassified", "road"], "paint": { "line-color": "$roadMinor", "line-width": 1.6 } },
+        { "id": "streets_mid", "type": "line", "source": "offline_cairo", "source-layer": "streets", "filter": ["in", "kind", "tertiary", "secondary"], "paint": { "line-color": "$roadMid", "line-width": 2.8 } },
+        { "id": "streets_major", "type": "line", "source": "offline_cairo", "source-layer": "streets", "filter": ["in", "kind", "primary", "trunk", "motorway"], "paint": { "line-color": "$roadMajor", "line-width": 3.8 } }
+      ]
+    }
+    """.trimIndent()
+}
+
+private fun openOfflineNavApp(context: Context, start: LatLng, dest: LatLng, label: String) {
+    val encodedLabel = URLEncoder.encode(label, "UTF-8")
+    // 1. Try Organic Maps direct route intent
+    val omUri = Uri.parse(
+        "om://route?sll=${start.latitude},${start.longitude}&saddr=موقعي" +
+            "&dll=${dest.latitude},${dest.longitude}&daddr=$encodedLabel&type=vehicle"
+    )
+    try {
+        val intent = Intent(Intent.ACTION_VIEW, omUri).apply {
+            setPackage("app.organicmaps")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+        return
+    } catch (_: Exception) {}
+
+    // 2. Try OsmAnd+ / OsmAnd geo intent
+    val geoUri = Uri.parse("geo:${dest.latitude},${dest.longitude}?q=${dest.latitude},${dest.longitude}($encodedLabel)")
+    for (pkg in listOf("net.osmand.plus", "net.osmand")) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, geoUri).apply {
+                setPackage(pkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            return
+        } catch (_: Exception) {}
+    }
+
+    // 3. Fallback to any map app on the car screen
+    try {
+        val intent = Intent(Intent.ACTION_VIEW, geoUri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        Toast.makeText(context, "ثبّت تطبيق Organic Maps أو OsmAnd للملاحة أوفلاين", Toast.LENGTH_LONG).show()
+    }
+}
+
+private fun openOfflineNavSearch(context: Context, query: String) {
+    val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+    val geoUri = Uri.parse("geo:0,0?q=$encoded")
+    for (pkg in listOf("app.organicmaps", "net.osmand.plus", "net.osmand")) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, geoUri).apply {
+                setPackage(pkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            return
+        } catch (_: Exception) {}
+    }
+    try {
+        val intent = Intent(Intent.ACTION_VIEW, geoUri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        Toast.makeText(context, "ثبّت تطبيق Organic Maps أو OsmAnd للملاحة أوفلاين", Toast.LENGTH_LONG).show()
+    }
+}
+
+
+private fun defaultCairoGizaPlaces(): List<SearchPlace> = listOf(
+    SearchPlace("أهرامات الجيزة", "الجيزة • معلم سياحي", LatLng(29.9792, 31.1342), "saved"),
+    SearchPlace("المتحف المصري الكبير", "الهرم • الجيزة", LatLng(29.9949, 31.1194), "saved"),
+    SearchPlace("ميدان التحرير", "وسط البلد • القاهرة", LatLng(30.0444, 31.2357), "saved"),
+    SearchPlace("برج القاهرة", "الزمالك • القاهرة", LatLng(30.0459, 31.2243), "saved"),
+    SearchPlace("مطار القاهرة الدولي", "مصر الجديدة • القاهرة", LatLng(30.1219, 31.4056), "saved"),
+    SearchPlace("مول مصر", "6 أكتوبر • الجيزة", LatLng(29.9718, 31.0168), "saved"),
+    SearchPlace("مول العرب", "6 أكتوبر • الجيزة", LatLng(30.0067, 30.9737), "saved"),
+    SearchPlace("سيتي ستارز", "مدينة نصر • القاهرة", LatLng(30.0729, 31.3459), "saved"),
+    SearchPlace("كايرو فيستيفال سيتي", "التجمع الخامس • القاهرة", LatLng(30.0299, 31.4084), "saved"),
+    SearchPlace("مسجد الحسين", "الحسين • القاهرة", LatLng(30.0478, 31.2624), "saved"),
+    SearchPlace("قلعة صلاح الدين", "القاهرة التاريخية", LatLng(30.0298, 31.2611), "saved"),
+    SearchPlace("الزمالك", "القاهرة", LatLng(30.0609, 31.2197), "saved"),
+    SearchPlace("الدقي", "الجيزة", LatLng(30.0385, 31.2121), "saved"),
+    SearchPlace("المهندسين", "الجيزة", LatLng(30.0561, 31.2001), "saved"),
+    SearchPlace("الهرم", "الجيزة", LatLng(29.9950, 31.1600), "saved"),
+    SearchPlace("فيصل", "الجيزة", LatLng(30.0055, 31.1750), "saved"),
+    SearchPlace("حدائق الأهرام", "الجيزة", LatLng(29.9698, 31.0956), "saved"),
+    SearchPlace("الشيخ زايد", "الجيزة", LatLng(30.0445, 30.9850), "saved"),
+    SearchPlace("المعادي", "القاهرة", LatLng(29.9602, 31.2569), "saved"),
+    SearchPlace("مدينة نصر", "القاهرة", LatLng(30.0511, 31.3656), "saved"),
+    SearchPlace("مستشفى قصر العيني", "القاهرة", LatLng(30.0315, 31.2294), "HOSPITALS"),
+    SearchPlace("مستشفى دار الفؤاد", "6 أكتوبر • الجيزة", LatLng(29.9967, 30.9665), "HOSPITALS")
+)
+
+private fun loadBundledPlacesFromAssets(context: Context): List<SearchPlace> {
+    val out = mutableListOf<SearchPlace>()
+    try {
+        context.assets.open("cairo_giza_places.csv").bufferedReader(Charsets.UTF_8).useLines { lines ->
+            lines.forEachIndexed { idx, rawLine ->
+                val line = rawLine.trim()
+                if (line.isBlank()) return@forEachIndexed
+                if (idx == 0 && (line.lowercase(Locale.ROOT).contains("lat") || line.lowercase(Locale.ROOT).contains("name"))) return@forEachIndexed
+                val sep = if (line.contains('\t')) '\t' else ','
+                val parts = line.split(sep).map { it.trim().trim('"') }
+                if (parts.size >= 3) {
+                    val latFirst = parts[0].toDoubleOrNull()
+                    val lngSecond = parts[1].toDoubleOrNull()
+                    if (latFirst != null && lngSecond != null && parts[2].isNotBlank()) {
+                        out.add(SearchPlace(parts[2], parts.getOrNull(3).orEmpty(), LatLng(latFirst, lngSecond), parts.getOrNull(3).orEmpty()))
+                    } else {
+                        val lat = parts[1].toDoubleOrNull()
+                        val lng = parts[2].toDoubleOrNull()
+                        if (lat != null && lng != null && parts[0].isNotBlank()) {
+                            out.add(SearchPlace(parts[0], parts.getOrNull(3).orEmpty(), LatLng(lat, lng), parts.getOrNull(3).orEmpty()))
+                        }
+                    }
+                }
+            }
+        }
+    } catch (_: Exception) {
+        // Optional asset file not bundled yet
+    }
+    return out
 }
