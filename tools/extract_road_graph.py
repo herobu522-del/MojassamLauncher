@@ -32,8 +32,8 @@ KIND_WEIGHT = {
     "secondary": 0.94, "tertiary": 1.05,
     "motorway_link": 0.85, "trunk_link": 0.90, "primary_link": 0.98,
     "secondary_link": 1.05, "tertiary_link": 1.12,
-    "unclassified": 1.25, "residential": 1.38,
-    "living_street": 1.50, "road": 1.30,
+    "unclassified": 1.12, "residential": 1.18,
+    "living_street": 1.30, "road": 1.15,
 }
 
 def tile_to_lonlat(tx, ty, zoom, px, py, extent):
