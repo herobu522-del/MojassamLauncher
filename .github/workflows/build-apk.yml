@@ -19,7 +19,7 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Build BRouter offline routing engine JARs & bundle car-fast profile
+      - name: Build BRouter offline routing engine JARs & bundle car profile
         run: |
           git clone --depth 1 https://github.com/abrensch/brouter.git /tmp/brouter
           cd /tmp/brouter
@@ -34,7 +34,21 @@ jobs:
           cp /tmp/brouter/brouter-mapaccess/build/libs/*.jar app/libs/
           ls -lh app/libs/
           mkdir -p app/src/main/assets/brouter/profiles2
-          cp /tmp/brouter/misc/profiles2/car-fast.brf app/src/main/assets/brouter/profiles2/car-fast.brf
+          ls -la /tmp/brouter/misc/profiles2/
+          if [ -f /tmp/brouter/misc/profiles2/lookups.dat ]; then
+            cp /tmp/brouter/misc/profiles2/lookups.dat app/src/main/assets/brouter/profiles2/lookups.dat
+          fi
+          if [ -f /tmp/brouter/misc/profiles2/car-vario.brf ]; then
+            cp /tmp/brouter/misc/profiles2/car-vario.brf app/src/main/assets/brouter/profiles2/car-fast.brf
+          elif [ -f /tmp/brouter/misc/profiles2/car-fast.brf ]; then
+            cp /tmp/brouter/misc/profiles2/car-fast.brf app/src/main/assets/brouter/profiles2/car-fast.brf
+          elif [ -f /tmp/brouter/misc/profiles2/car-eco.brf ]; then
+            cp /tmp/brouter/misc/profiles2/car-eco.brf app/src/main/assets/brouter/profiles2/car-fast.brf
+          else
+            echo "ERROR: No car profile found in /tmp/brouter/misc/profiles2/"
+            exit 1
+          fi
+          ls -lh app/src/main/assets/brouter/profiles2/
 
       - name: Download Egypt BRouter routing segments (Cairo, Giza, October, Zayed, Alex, Delta)
         run: |
