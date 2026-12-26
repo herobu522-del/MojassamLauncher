@@ -2691,6 +2691,37 @@ fun SettingsDialog(
                     }
                 }
                 item {
+                    // COLOR WHEEL PICKER FOR NISSAN SUNNY N17 THEME
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = Color(0xFF1E293B),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, Color.hsv(sunnyAccentHue, 0.72f, 0.96f).copy(alpha = 0.6f), RoundedCornerShape(14.dp))
+                            .clickable { onOpenColorWheel() }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .background(Color.hsv(sunnyAccentHue, 0.72f, 0.96f), CircleShape)
+                                        .border(2.dp, Color.White, CircleShape)
+                                )
+                                Column {
+                                    Text("عجلة ألوان ثيم نيسان صني N17", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    Text("اضغط لتغيير لون الداشبورد بحرية", color = Color(0xFFCBD5E1), fontSize = 10.sp)
+                                }
+                            }
+                            Icon(Icons.Default.Palette, contentDescription = null, tint = Color.hsv(sunnyAccentHue, 0.72f, 0.96f))
+                        }
+                    }
+                }
+                item {
                     Text("الوضع النهاري / الليلي", color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold, fontSize = 12.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         ThemeMode.entries.forEach { m ->
@@ -4017,36 +4048,6 @@ private fun BluetoothThemeDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    // COLOR WHEEL PICKER FOR NISSAN SUNNY N17 THEME
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = Color(0xFF1E293B),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(1.dp, Color.hsv(sunnyAccentHue, 0.72f, 0.96f).copy(alpha = 0.6f), RoundedCornerShape(14.dp))
-                            .clickable { onOpenColorWheel() }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .background(Color.hsv(sunnyAccentHue, 0.72f, 0.96f), CircleShape)
-                                        .border(2.dp, Color.White, CircleShape)
-                                )
-                                Column {
-                                    Text("عجلة ألوان ثيم نيسان صني N17", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                    Text("اضغط لتغيير لون الداشبورد بحرية", color = Color(0xFFCBD5E1), fontSize = 10.sp)
-                                }
-                            }
-                            Icon(Icons.Default.Palette, contentDescription = null, tint = Color.hsv(sunnyAccentHue, 0.72f, 0.96f))
-                        }
-                    }
-
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = Color(0xFF281C40),
