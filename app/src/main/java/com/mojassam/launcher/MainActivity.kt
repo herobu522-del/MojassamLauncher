@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
 import android.graphics.Paint
@@ -14,10 +15,13 @@ import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import android.view.KeyEvent
 import android.widget.Toast
@@ -25,6 +29,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -48,7 +53,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -68,11 +75,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
+import org.maplibre.android.geometry.LatLngBounds
+import org.maplibre.android.offline.OfflineManager
+import org.maplibre.android.offline.OfflineRegion
+import org.maplibre.android.offline.OfflineRegionError
+import org.maplibre.android.offline.OfflineRegionStatus
+import org.maplibre.android.offline.OfflineTilePyramidRegionDefinition
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
@@ -84,6 +98,7 @@ import org.maplibre.android.style.layers.PropertyFactory.*
 import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.android.style.sources.VectorSource
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -92,6 +107,23 @@ import java.time.chrono.HijrahDate
 import java.time.format.DateTimeFormatter
 import java.util.*
 import kotlin.math.*
+
+enum class LauncherSkin(
+    val label: String,
+    val subtitle: String,
+    val accent: Color,
+    val bgTop: Color,
+    val bgBottom: Color,
+    val isDark: Boolean,
+    val usesMapByDefault: Boolean
+) {
+    MOJASSAM_3D("مجسّم 3D", "خريطة حقيقية مجسمة", Color(0xFF2563EB), Color(0xFFE2E8F0), Color(0xFFCBD5E1), false, true),
+    MERCEDES("مرسيدس", "أزرق فاخر وإضاءة هادئة", Color(0xFF06B6D4), Color(0xFF020617), Color(0xFF0F2942), true, false),
+    EMERALD("زمردي", "أخضر مريح للعين ليلاً", Color(0xFF10B981), Color(0xFF022C22), Color(0xFF064E3B), true, false),
+    SPORT_DARK("قياسي داكن", "رياضي أسود وأحمر", Color(0xFFEF4444), Color(0xFF09090B), Color(0xFF270A0A), true, false),
+    CYBER("عصري ملوّن", "ألوان متدرجة جريئة", Color(0xFFA855F7), Color(0xFF1E1B4B), Color(0xFF4C1D95), true, false),
+    CLASSIC_LIGHT("فاتح عصري", "واجهة بيضاء نضيفة", Color(0xFF0284C7), Color(0xFFF8FAFC), Color(0xFFE2E8F0), false, false)
+}
 
 enum class IconTheme(val label: String) {
     DEFAULT("افتراضي"),
@@ -102,10 +134,11 @@ enum class IconTheme(val label: String) {
 
 enum class WallpaperMode(val label: String) {
     MAP("خريطة 3D"),
+    SKIN_BG("خلفية الثيم"),
     DESERT("صحراء"),
     SUNSET("غروب"),
     AURORA("شفق"),
-    LIGHT("فاتح")
+    CUSTOM("صورتي")
 }
 
 enum class WidgetTab(val label: String) {
@@ -114,16 +147,29 @@ enum class WidgetTab(val label: String) {
     MAPS("خرائط")
 }
 
+enum class CarMarkerStyle(val label: String) {
+    ARROW("سهم كلاسيك"),
+    SEDAN("سيدان"),
+    SUV("SUV"),
+    SPORT("سبورت")
+}
+
+enum class CarMarkerColor(val label: String, val hex: String) {
+    BLUE("أزرق", "#2563EB"),
+    RED("أحمر", "#EF4444"),
+    EMERALD("أخضر", "#10B981"),
+    GOLD("ذهبي", "#F59E0B"),
+    CYAN("سماوي", "#06B6D4"),
+    WHITE("أبيض", "#F8FAFC")
+}
+
 enum class ThemeMode(val label: String) {
     AUTO("تلقائي"),
     DAY("نهار"),
     NIGHT("ليل")
 }
 
-data class InstalledApp(
-    val label: String,
-    val packageName: String
-)
+data class InstalledApp(val label: String, val packageName: String)
 
 data class RouteStep(
     val instruction: String,
@@ -144,8 +190,19 @@ data class RouteInfo(
 data class SearchPlace(
     val name: String,
     val subtitle: String,
-    val latLng: LatLng
+    val latLng: LatLng,
+    val category: String = ""
 )
+
+enum class QuickCategory(val label: String, val query: String, val icon: ImageVector) {
+    RESTAURANTS("مطاعم", "restaurant", Icons.Default.Restaurant),
+    HOTELS("فنادق", "hotel", Icons.Default.Hotel),
+    GAS("بنزينات", "gas station", Icons.Default.LocalGasStation),
+    PHARMACY("صيدليات", "pharmacy", Icons.Default.LocalPharmacy),
+    ATM("ATM", "atm", Icons.Default.AttachMoney),
+    CAFES("كافيهات", "cafe", Icons.Default.LocalCafe),
+    HOSPITALS("مستشفيات", "hospital", Icons.Default.LocalHospital)
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -170,7 +227,13 @@ fun CarLauncherScreen() {
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val nowPlaying by MediaNotificationListener.nowPlaying.collectAsState()
 
-    // Text-to-Speech (Arabic Voice Guidance)
+    val travelDuaText = "سبحان الذي سخر لنا هذا وما كنا له مقرنين، وإنا إلى ربنا لمنقلبون. اللهم إنا نسألك في سفرنا هذا البر والتقوى، ومن العمل ما ترضى."
+    var duaEnabled by remember { mutableStateOf(prefs.getBoolean("dua_enabled", true)) }
+    var voiceMuted by remember { mutableStateOf(prefs.getBoolean("voice_muted", false)) }
+    var duaSpokenThisLaunch by remember { mutableStateOf(false) }
+    var showDuaBanner by remember { mutableStateOf(false) }
+
+    // Arabic Text-to-Speech
     var ttsReady by remember { mutableStateOf(false) }
     val tts = remember {
         var instance: TextToSpeech? = null
@@ -182,6 +245,20 @@ fun CarLauncherScreen() {
         }
         instance
     }
+
+    LaunchedEffect(ttsReady, duaEnabled) {
+        if (ttsReady && duaEnabled && !duaSpokenThisLaunch) {
+            duaSpokenThisLaunch = true
+            showDuaBanner = true
+            delay(800)
+            try {
+                tts.speak(travelDuaText, TextToSpeech.QUEUE_FLUSH, null, "mojassam_dua")
+            } catch (_: Exception) {
+            }
+            delay(8000)
+            showDuaBanner = false
+        }
+    }
     DisposableEffect(Unit) {
         onDispose {
             try {
@@ -192,7 +269,8 @@ fun CarLauncherScreen() {
         }
     }
 
-    fun speakArabic(text: String) {
+    fun speakArabic(text: String, ignoreMute: Boolean = false) {
+        if (voiceMuted && !ignoreMute) return
         if (ttsReady && text.isNotBlank()) {
             try {
                 tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "mojassam_nav")
@@ -201,7 +279,13 @@ fun CarLauncherScreen() {
         }
     }
 
-    // Settings State
+    // Persisted Preferences
+    var skin by remember {
+        mutableStateOf(
+            runCatching { LauncherSkin.valueOf(prefs.getString("launcher_skin", "MOJASSAM_3D") ?: "MOJASSAM_3D") }
+                .getOrDefault(LauncherSkin.MOJASSAM_3D)
+        )
+    }
     var themeMode by remember {
         mutableStateOf(
             runCatching { ThemeMode.valueOf(prefs.getString("theme_mode", "AUTO") ?: "AUTO") }
@@ -220,8 +304,54 @@ fun CarLauncherScreen() {
                 .getOrDefault(WallpaperMode.MAP)
         )
     }
+    var speedLimit by remember { mutableIntStateOf(prefs.getInt("speed_limit", 100)) }
+    var carMarkerStyle by remember {
+        mutableStateOf(
+            runCatching { CarMarkerStyle.valueOf(prefs.getString("car_marker_style", "ARROW") ?: "ARROW") }
+                .getOrDefault(CarMarkerStyle.ARROW)
+        )
+    }
+    var carMarkerColor by remember {
+        mutableStateOf(
+            runCatching { CarMarkerColor.valueOf(prefs.getString("car_marker_color", "BLUE") ?: "BLUE") }
+                .getOrDefault(CarMarkerColor.BLUE)
+        )
+    }
 
-    // Saved Home & Work Locations
+    // Custom Wallpaper Bitmap
+    val customWpFile = remember { File(context.filesDir, "custom_wp.jpg") }
+    var customWpBitmap by remember {
+        mutableStateOf(
+            if (customWpFile.exists()) runCatching { BitmapFactory.decodeFile(customWpFile.absolutePath) }.getOrNull() else null
+        )
+    }
+
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        customWpFile.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    val bmp = BitmapFactory.decodeFile(customWpFile.absolutePath)
+                    withContext(Dispatchers.Main) {
+                        if (bmp != null) {
+                            customWpBitmap = bmp
+                            wallpaperMode = WallpaperMode.CUSTOM
+                            prefs.edit().putString("wallpaper_mode", wallpaperMode.name).apply()
+                            Toast.makeText(context, "تم تعيين صورتك كخلفية", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                } catch (_: Exception) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(context, "تعذّر تحميل الصورة", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
+    // Home / Work Saved Spots
     var homeLatLng by remember {
         mutableStateOf(
             if (prefs.contains("home_lat")) {
@@ -237,16 +367,12 @@ fun CarLauncherScreen() {
         )
     }
 
-    // Recent Apps History
+    // Recent Apps
     var recentPackages by remember {
         mutableStateOf(
-            prefs.getString("recent_pkgs", "")
-                ?.split(",")
-                ?.filter { it.isNotBlank() }
-                ?: emptyList()
+            prefs.getString("recent_pkgs", "")?.split(",")?.filter { it.isNotBlank() } ?: emptyList()
         )
     }
-
     fun recordRecentApp(pkg: String) {
         if (pkg.isBlank()) return
         val updated = (listOf(pkg) + recentPackages.filter { it != pkg }).take(12)
@@ -254,15 +380,26 @@ fun CarLauncherScreen() {
         prefs.edit().putString("recent_pkgs", updated.joinToString(",")).apply()
     }
 
+    // Live State
     var followCar by remember { mutableStateOf(true) }
     var is3DView by remember { mutableStateOf(true) }
     var activeTab by remember { mutableStateOf(WidgetTab.YOUTUBE) }
 
     var currentLocation by remember { mutableStateOf(LatLng(30.0444, 31.2357)) }
+    var lastTripLocation by remember { mutableStateOf<LatLng?>(null) }
     var currentBearing by remember { mutableFloatStateOf(0f) }
     var speedKmh by remember { mutableIntStateOf(0) }
     var hasGpsFix by remember { mutableStateOf(false) }
 
+    // Trip Computer
+    var tripDistanceKm by remember { mutableDoubleStateOf(0.0) }
+    var tripStartTimeMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var lastSpeedWarnMs by remember { mutableLongStateOf(0L) }
+
+    // Weather
+    var weatherText by remember { mutableStateOf("--°") }
+
+    // Navigation
     var selectedPin by remember { mutableStateOf<LatLng?>(null) }
     var selectedPinName by remember { mutableStateOf("نقطة محددة") }
     var activeRoute by remember { mutableStateOf<RouteInfo?>(null) }
@@ -271,10 +408,24 @@ fun CarLauncherScreen() {
     var lastRerouteMs by remember { mutableLongStateOf(0L) }
     var routeLoading by remember { mutableStateOf(false) }
 
+    // Dialogs
+    var showThemePicker by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var showAppsDrawer by remember { mutableStateOf(false) }
     var showRecentDialog by remember { mutableStateOf(false) }
     var showSearchDialog by remember { mutableStateOf(false) }
+    var searchInitialQuery by remember { mutableStateOf("") }
+    var searchInitialResults by remember { mutableStateOf<List<SearchPlace>>(emptyList()) }
+    var offlinePlaces by remember { mutableStateOf((loadOfflinePlaces(prefs) + defaultCairoGizaPlaces()).distinctBy { it.name }) }
+    LaunchedEffect(Unit) {
+        val assetPlaces = withContext(Dispatchers.IO) { loadBundledPlacesFromAssets(context) }
+        if (assetPlaces.isNotEmpty()) {
+            offlinePlaces = (offlinePlaces + assetPlaces).distinctBy { "${it.name}|${(it.latLng.latitude * 1000).roundToInt()}|${(it.latLng.longitude * 1000).roundToInt()}" }
+        }
+    }
+    var offlineDownloading by remember { mutableStateOf(false) }
+    var offlineProgress by remember { mutableStateOf(0) }
+    var offlineStatusText by remember { mutableStateOf(prefs.getString("offline_status", "لم يتم تحميل خريطة أوفلاين بعد") ?: "لم يتم تحميل خريطة أوفلاين بعد") }
     var isPlayingMock by remember { mutableStateOf(false) }
 
     val maxVol = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
@@ -297,35 +448,125 @@ fun CarLauncherScreen() {
         }
     }
 
+    // Fetch live weather from Open-Meteo (free, no key)
+    LaunchedEffect(hasGpsFix) {
+        val fetched = fetchWeatherText(currentLocation.latitude, currentLocation.longitude)
+        if (fetched != null) weatherText = fetched
+    }
+
     val isNight = when (themeMode) {
         ThemeMode.AUTO -> autoIsNight
         ThemeMode.DAY -> false
         ThemeMode.NIGHT -> true
     }
 
+    val accentColor = skin.accent
+    val panelBg = if (isNight) Color(0xCC0F172A) else Color(0xE0F8FAFC)
+    val panelText = if (isNight) Color(0xFFF8FAFC) else Color(0xFF0F172A)
+    val subCardBg = if (isNight) Color(0xB31E293B) else Color(0xDCE2E8F0)
+    val subtleBorder = if (isNight) accentColor.copy(alpha = 0.35f) else Color.White
+
     fun persist() {
         prefs.edit()
+            .putString("launcher_skin", skin.name)
             .putString("theme_mode", themeMode.name)
             .putString("icon_theme", iconTheme.name)
             .putString("wallpaper_mode", wallpaperMode.name)
+            .putInt("speed_limit", speedLimit)
+            .putString("car_marker_style", carMarkerStyle.name)
+            .putString("car_marker_color", carMarkerColor.name)
+            .putBoolean("dua_enabled", duaEnabled)
+            .putBoolean("voice_muted", voiceMuted)
             .apply()
+    }
+
+    fun cachePlaces(newPlaces: List<SearchPlace>, category: String = "") {
+        if (newPlaces.isEmpty()) return
+        val tagged = newPlaces.map { if (category.isNotBlank() && it.category.isBlank()) it.copy(category = category) else it }
+        val merged = (tagged + offlinePlaces).distinctBy { "${it.name}|${(it.latLng.latitude * 1000).roundToInt()}|${(it.latLng.longitude * 1000).roundToInt()}" }.take(120)
+        offlinePlaces = merged
+        saveOfflinePlaces(prefs, merged)
+    }
+
+    fun downloadOfflineArea() {
+        if (offlineDownloading) return
+        offlineDownloading = true
+        offlineProgress = 0
+        offlineStatusText = "جاري تجهيز تحميل المنطقة..."
+        val styleUrl = if (isNight) "https://tiles.openfreemap.org/styles/dark" else "https://tiles.openfreemap.org/styles/liberty"
+        val delta = 0.135 // ~15 km radius
+        val bounds = LatLngBounds.Builder()
+            .include(LatLng(currentLocation.latitude - delta, currentLocation.longitude - delta))
+            .include(LatLng(currentLocation.latitude + delta, currentLocation.longitude + delta))
+            .build()
+        val def = OfflineTilePyramidRegionDefinition(
+            styleUrl,
+            bounds,
+            10.0,
+            15.5,
+            context.resources.displayMetrics.density
+        )
+        val metadata = JSONObject()
+            .put("name", "my_area")
+            .put("lat", currentLocation.latitude)
+            .put("lng", currentLocation.longitude)
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        OfflineManager.getInstance(context).createOfflineRegion(
+            def,
+            metadata,
+            object : OfflineManager.CreateOfflineRegionCallback {
+                override fun onCreate(offlineRegion: OfflineRegion) {
+                    offlineRegion.setObserver(object : OfflineRegion.OfflineRegionObserver {
+                        override fun onStatusChanged(status: OfflineRegionStatus) {
+                            val pct = if (status.requiredResourceCount > 0) {
+                                ((status.completedResourceCount.toDouble() / status.requiredResourceCount.toDouble()) * 100.0).roundToInt().coerceIn(0, 100)
+                            } else 0
+                            offlineProgress = pct
+                            if (status.isComplete) {
+                                offlineDownloading = false
+                                offlineProgress = 100
+                                offlineStatusText = "تم تحميل خريطة منطقتك أوفلاين (15 كم)"
+                                prefs.edit().putString("offline_status", offlineStatusText).apply()
+                                offlineRegion.setDownloadState(OfflineRegion.STATE_INACTIVE)
+                                Toast.makeText(context, "اكتمل تحميل الخريطة أوفلاين", Toast.LENGTH_LONG).show()
+                            } else {
+                                offlineStatusText = "جاري التحميل... $pct%"
+                            }
+                        }
+
+                        override fun onError(error: OfflineRegionError) {
+                            offlineDownloading = false
+                            offlineStatusText = "تعذّر إكمال التحميل: تأكد من الإنترنت"
+                        }
+
+                        override fun mapboxTileCountLimitExceeded(limit: Long) {
+                            offlineDownloading = false
+                            offlineStatusText = "المنطقة كبيرة جداً، تم بلوغ الحد ($limit)"
+                        }
+                    })
+                    offlineRegion.setDownloadState(OfflineRegion.STATE_ACTIVE)
+                }
+
+                override fun onError(error: String) {
+                    offlineDownloading = false
+                    offlineStatusText = "تعذّر بدء التحميل أوفلاين"
+                }
+            }
+        )
     }
 
     fun saveHome(loc: LatLng) {
         homeLatLng = loc
-        prefs.edit()
-            .putFloat("home_lat", loc.latitude.toFloat())
-            .putFloat("home_lng", loc.longitude.toFloat())
-            .apply()
+        prefs.edit().putFloat("home_lat", loc.latitude.toFloat()).putFloat("home_lng", loc.longitude.toFloat()).apply()
+        cachePlaces(listOf(SearchPlace("البيت", "موقع محفوظ", loc, "saved")))
         Toast.makeText(context, "تم حفظ موقع البيت", Toast.LENGTH_SHORT).show()
     }
 
     fun saveWork(loc: LatLng) {
         workLatLng = loc
-        prefs.edit()
-            .putFloat("work_lat", loc.latitude.toFloat())
-            .putFloat("work_lng", loc.longitude.toFloat())
-            .apply()
+        prefs.edit().putFloat("work_lat", loc.latitude.toFloat()).putFloat("work_lng", loc.longitude.toFloat()).apply()
+        cachePlaces(listOf(SearchPlace("العمل", "موقع محفوظ", loc, "saved")))
         Toast.makeText(context, "تم حفظ موقع العمل", Toast.LENGTH_SHORT).show()
     }
 
@@ -339,6 +580,7 @@ fun CarLauncherScreen() {
                 currentStepIndex = 0
                 lastSpokenKey = ""
                 selectedPin = null
+                wallpaperMode = WallpaperMode.MAP
                 followCar = true
                 if (isReroute) {
                     speakArabic("تم إعادة حساب المسار")
@@ -346,8 +588,19 @@ fun CarLauncherScreen() {
                     val first = result.steps.firstOrNull()?.instruction ?: "ابدأ التحرك"
                     speakArabic("بدأ التوجيه. $first")
                 }
-            } else if (!isReroute) {
-                Toast.makeText(context, "تأكد من الإنترنت لحساب المسار", Toast.LENGTH_SHORT).show()
+            } else {
+                val offlineRoute = buildOfflineDirectRoute(currentLocation, dest, label)
+                activeRoute = offlineRoute
+                currentStepIndex = 0
+                lastSpokenKey = ""
+                selectedPin = null
+                wallpaperMode = WallpaperMode.MAP
+                followCar = true
+                if (!isReroute) {
+                    val first = offlineRoute.steps.firstOrNull()?.instruction ?: "توجّه نحو وجهتك"
+                    speakArabic("لا يوجد إنترنت، تم رسم مسار مباشر أوفلاين. $first")
+                    Toast.makeText(context, "وضع أوفلاين: تم رسم مسار مباشر للمكان", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -365,29 +618,93 @@ fun CarLauncherScreen() {
             result[Manifest.permission.ACCESS_COARSE_LOCATION] == true
     }
 
+    // Arabic Voice Search Launcher
+    val voiceSearchLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { activityResult ->
+        val spokenList = activityResult.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+        val spokenQuery = spokenList?.firstOrNull()?.trim().orEmpty()
+        if (spokenQuery.isNotBlank()) {
+            Toast.makeText(context, "جاري البحث عن: $spokenQuery", Toast.LENGTH_SHORT).show()
+            scope.launch {
+                val onlineResults = searchPhotonPlaces(spokenQuery, currentLocation)
+                if (onlineResults.isNotEmpty()) cachePlaces(onlineResults)
+                val results = if (onlineResults.isNotEmpty()) onlineResults else filterOfflinePlaces(offlinePlaces, spokenQuery)
+                val first = results.firstOrNull()
+                if (first != null) {
+                    wallpaperMode = WallpaperMode.MAP
+                    selectedPin = first.latLng
+                    selectedPinName = first.name
+                    followCar = false
+                    mapRef?.animateCamera(
+                        CameraUpdateFactory.newCameraPosition(
+                            CameraPosition.Builder()
+                                .target(first.latLng)
+                                .zoom(16.0)
+                                .tilt(if (is3DView) 50.0 else 0.0)
+                                .build()
+                        )
+                    )
+                    speakArabic("تم العثور على ${first.name}. اضغط روح له لبدء التوجيه")
+                } else {
+                    Toast.makeText(context, "مفيش نتائج لـ: $spokenQuery", Toast.LENGTH_SHORT).show()
+                    speakArabic("لم يتم العثور على هذا المكان")
+                }
+            }
+        }
+    }
+
+    fun launchVoiceSearch() {
+        try {
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-EG")
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "قول اسم المكان أو الشارع")
+            }
+            voiceSearchLauncher.launch(intent)
+        } catch (_: Exception) {
+            Toast.makeText(context, "البحث الصوتي غير مدعوم على هذا الجهاز", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     LaunchedEffect(Unit) {
         if (!hasLocationPermission) {
             permissionLauncher.launch(
-                arrayOf(
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION
-                )
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
             )
         }
     }
 
-    // Live GPS Listener + Turn-by-Turn Advancement + Auto-Reroute
+    // GPS Listener
     DisposableEffect(hasLocationPermission) {
         val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
         val listener = object : LocationListener {
             override fun onLocationChanged(loc: Location) {
                 hasGpsFix = true
                 val newLatLng = LatLng(loc.latitude, loc.longitude)
+
+                // Accumulate trip distance
+                val prev = lastTripLocation
+                if (prev != null) {
+                    val deltaM = haversineMeters(prev, newLatLng)
+                    if (deltaM in 3.0..200.0) {
+                        tripDistanceKm += deltaM / 1000.0
+                    }
+                }
+                lastTripLocation = newLatLng
+
                 currentLocation = newLatLng
                 if (loc.hasBearing() && loc.speed > 1.0f) {
                     currentBearing = loc.bearing
                 }
                 speedKmh = if (loc.hasSpeed()) (loc.speed * 3.6f).roundToInt() else 0
+
+                // Speed limit alert
+                val nowMs = System.currentTimeMillis()
+                if (speedLimit > 0 && speedKmh > speedLimit && nowMs - lastSpeedWarnMs > 30_000L) {
+                    lastSpeedWarnMs = nowMs
+                    speakArabic("تنبيه، لقد تجاوزت السرعة المحددة")
+                }
 
                 if (followCar) {
                     mapRef?.animateCamera(
@@ -403,7 +720,7 @@ fun CarLauncherScreen() {
                     )
                 }
 
-                // Turn-by-turn guidance update
+                // Turn-by-turn guidance
                 val route = activeRoute
                 if (route != null && route.steps.isNotEmpty()) {
                     val step = route.steps.getOrNull(currentStepIndex)
@@ -417,13 +734,9 @@ fun CarLauncherScreen() {
                         } else if (distToStep < 45 && currentStepIndex == route.steps.lastIndex) {
                             speakArabic("وصلت إلى وجهتك")
                             activeRoute = null
-                        } else {
-                            // Auto-reroute if significantly off-path (> 450 m from current step target & moving)
-                            val nowMs = System.currentTimeMillis()
-                            if (distToStep > step.distanceMeters + 160 && nowMs - lastRerouteMs > 20_000L && loc.speed > 2.5f) {
-                                lastRerouteMs = nowMs
-                                startNavigationTo(route.target, route.targetName, isReroute = true)
-                            }
+                        } else if (distToStep > step.distanceMeters + 160 && nowMs - lastRerouteMs > 20_000L && loc.speed > 2.5f) {
+                            lastRerouteMs = nowMs
+                            startNavigationTo(route.target, route.targetName, isReroute = true)
                         }
                     }
                 }
@@ -454,86 +767,115 @@ fun CarLauncherScreen() {
         }
     }
 
-    val panelBg = if (isNight) Color(0xCC0F172A) else Color(0xDCF8FAFC)
-    val panelText = if (isNight) Color(0xFFF8FAFC) else Color(0xFF0F172A)
-    val subCardBg = if (isNight) Color(0xB31E293B) else Color(0xDDE2E8F0)
-    val subtleBorder = if (isNight) Color(0x4094A3B8) else Color(0xFFFFFFFF)
+    val isOverSpeed = speedLimit > 0 && speedKmh > speedLimit
+    val tripMinutes = ((System.currentTimeMillis() - tripStartTimeMs) / 60_000L).coerceAtLeast(0L)
 
     Box(modifier = Modifier.fillMaxSize()) {
-        if (wallpaperMode == WallpaperMode.MAP) {
-            Real3DMapView(
-                isNight = isNight,
-                is3DView = is3DView,
-                carLocation = currentLocation,
-                carBearing = currentBearing,
-                selectedPin = selectedPin,
-                activeRouteGeoJson = activeRoute?.geoJson,
-                onMapReady = { map -> mapRef = map },
-                onMapTap = { latLng ->
-                    selectedPin = latLng
-                    selectedPinName = "نقطة مختارة"
-                    followCar = false
-                }
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(wallpaperBrush(wallpaperMode))
-            )
+        // BACKGROUND LAYER
+        when {
+            wallpaperMode == WallpaperMode.MAP -> {
+                Real3DMapView(
+                    isNight = isNight,
+                    is3DView = is3DView,
+                    carLocation = currentLocation,
+                    carBearing = currentBearing,
+                    carMarkerStyle = carMarkerStyle,
+                    carMarkerColor = carMarkerColor,
+                    selectedPin = selectedPin,
+                    activeRouteGeoJson = activeRoute?.geoJson,
+                    onMapReady = { map -> mapRef = map },
+                    onMapTap = { latLng ->
+                        selectedPin = latLng
+                        selectedPinName = "نقطة مختارة"
+                        followCar = false
+                    }
+                )
+            }
+            wallpaperMode == WallpaperMode.CUSTOM && customWpBitmap != null -> {
+                Image(
+                    bitmap = customWpBitmap!!.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            else -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(wallpaperBrush(wallpaperMode, skin, isNight))
+                )
+            }
         }
 
-        // TOP START (Right in RTL): Clock, Date, Hijri, Camera & Theme pills
+        // TOP START: Clock, Weather, Dates, Camera & Theme Buttons
         Column(
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .padding(start = 18.dp, top = 12.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
-            val isDarkBg = isNight || wallpaperMode == WallpaperMode.DESERT || wallpaperMode == WallpaperMode.SUNSET || wallpaperMode == WallpaperMode.AURORA
+            val darkTextOnBg = !isNight && (wallpaperMode == WallpaperMode.MAP || wallpaperMode == WallpaperMode.SKIN_BG)
+            val heroColor = if (darkTextOnBg) Color(0xFF0F172A) else Color.White
             Text(
                 text = currentClock,
                 fontSize = 44.sp,
                 fontWeight = FontWeight.ExtraBold,
-                color = if (isDarkBg) Color.White else Color(0xFF0F172A)
+                color = heroColor
             )
             Text(
-                text = gregDate + if (hijriDate.isNotEmpty()) "  •  $hijriDate" else "",
+                text = "$weatherText  •  $gregDate" + if (hijriDate.isNotEmpty()) "  •  $hijriDate" else "",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = if (isDarkBg) Color(0xFFE2E8F0) else Color(0xFF334155)
+                color = heroColor.copy(alpha = 0.88f)
             )
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
                 modifier = Modifier.padding(top = 6.dp)
             ) {
                 Surface(
                     shape = RoundedCornerShape(50),
-                    color = panelBg,
-                    modifier = Modifier
-                        .border(1.dp, subtleBorder, RoundedCornerShape(50))
-                        .clickable {
-                            is3DView = !is3DView
-                            followCar = true
-                            mapRef?.animateCamera(
-                                CameraUpdateFactory.newCameraPosition(
-                                    CameraPosition.Builder()
-                                        .target(currentLocation)
-                                        .zoom(if (is3DView) 16.8 else 15.0)
-                                        .tilt(if (is3DView) 58.0 else 0.0)
-                                        .bearing(if (is3DView) currentBearing.toDouble() else 0.0)
-                                        .build()
-                                )
-                            )
-                        }
+                    color = accentColor,
+                    modifier = Modifier.clickable { showThemePicker = true }
                 ) {
                     Text(
-                        text = if (is3DView) "من ورا 3D" else "من فوق",
-                        color = panelText,
-                        fontSize = 12.sp,
+                        text = "الواجهات (${skin.label})",
+                        color = Color.White,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                     )
+                }
+
+                if (wallpaperMode == WallpaperMode.MAP) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = panelBg,
+                        modifier = Modifier
+                            .border(1.dp, subtleBorder, RoundedCornerShape(50))
+                            .clickable {
+                                is3DView = !is3DView
+                                followCar = true
+                                mapRef?.animateCamera(
+                                    CameraUpdateFactory.newCameraPosition(
+                                        CameraPosition.Builder()
+                                            .target(currentLocation)
+                                            .zoom(if (is3DView) 16.8 else 15.0)
+                                            .tilt(if (is3DView) 58.0 else 0.0)
+                                            .bearing(if (is3DView) currentBearing.toDouble() else 0.0)
+                                            .build()
+                                    )
+                                )
+                            }
+                    ) {
+                        Text(
+                            text = if (is3DView) "3D" else "2D",
+                            color = panelText,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                        )
+                    }
                 }
 
                 Surface(
@@ -557,15 +899,42 @@ fun CarLauncherScreen() {
                             ThemeMode.NIGHT -> "ليل"
                         },
                         color = panelText,
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
                     )
                 }
             }
         }
 
-        // TOP END (Left in RTL): Turn-by-Turn Navigation Banner + Search + Tabbed Widget Card
+        // STARTUP TRAVEL DUA BANNER
+        if (showDuaBanner) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = Color(0xEE0F172A),
+                shadowElevation = 12.dp,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 14.dp, start = 20.dp, end = 20.dp)
+                    .widthIn(max = 460.dp)
+                    .border(1.5.dp, Color(0xFF10B981), RoundedCornerShape(20.dp))
+                    .clickable { showDuaBanner = false }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Color(0xFF34D399), modifier = Modifier.size(22.dp))
+                    Column {
+                        Text("دعاء الركوب", color = Color(0xFF34D399), fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                        Text(text = travelDuaText, color = Color.White, fontSize = 11.sp, lineHeight = 16.sp)
+                    }
+                }
+            }
+        }
+
+        // TOP END: Navigation Banner + Tabbed Media/Bluetooth/Maps Card
         Column(
             modifier = Modifier
                 .align(Alignment.TopEnd)
@@ -573,11 +942,10 @@ fun CarLauncherScreen() {
                 .width(275.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Turn-by-Turn Banner
             val currentStep = activeRoute?.steps?.getOrNull(currentStepIndex)
             Surface(
                 shape = RoundedCornerShape(18.dp),
-                color = Color(0xFF1D4ED8),
+                color = accentColor,
                 shadowElevation = 8.dp
             ) {
                 Row(
@@ -595,7 +963,7 @@ fun CarLauncherScreen() {
                         Box(
                             modifier = Modifier
                                 .size(34.dp)
-                                .background(Color.White.copy(alpha = 0.2f), RoundedCornerShape(10.dp)),
+                                .background(Color.White.copy(alpha = 0.22f), RoundedCornerShape(10.dp)),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
@@ -625,11 +993,11 @@ fun CarLauncherScreen() {
                             Text(
                                 text = when {
                                     activeRoute != null -> "${activeRoute!!.distanceText} • ${activeRoute!!.durationText}"
-                                    selectedPin != null -> "اضغط «روح له» لبدء التوجيه الصوتي"
-                                    hasGpsFix -> "اضغط هنا للبحث بالاسم"
-                                    else -> "انتظار إشارة GPS"
+                                    selectedPin != null -> "اضغط «روح له» لبدء التوجيه"
+                                    hasGpsFix -> "تم تحديد موقعك"
+                                    else -> "وضع المعاينة (لا يوجد GPS)"
                                 },
-                                color = Color(0xFFDBEAFE),
+                                color = Color.White.copy(alpha = 0.88f),
                                 fontSize = 10.sp,
                                 maxLines = 1
                             )
@@ -637,47 +1005,147 @@ fun CarLauncherScreen() {
                     }
 
                     if (activeRoute != null) {
-                        TextButton(
-                            onClick = { activeRoute = null },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
-                        ) {
-                            Text("إلغاء", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = {
+                                    voiceMuted = !voiceMuted
+                                    if (voiceMuted) runCatching { tts.stop() }
+                                    persist()
+                                },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (voiceMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                                    contentDescription = if (voiceMuted) "تشغيل الصوت" else "كتم الصوت",
+                                    tint = if (voiceMuted) Color(0xFFFCA5A5) else Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    val target = activeRoute?.target ?: return@IconButton
+                                    val name = activeRoute?.targetName ?: "الوجهة"
+                                    openOfflineNavApp(context, currentLocation, target, name)
+                                },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Directions,
+                                    contentDescription = "فتح في Organic Maps / OsmAnd",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            TextButton(
+                                onClick = { activeRoute = null },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                            ) {
+                                Text("إلغاء", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                            }
                         }
                     } else if (selectedPin != null) {
-                        Button(
-                            onClick = {
-                                val dest = selectedPin ?: return@Button
-                                startNavigationTo(dest, selectedPinName)
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color(0xFF1D4ED8)),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                            modifier = Modifier.height(30.dp),
-                            enabled = !routeLoading
-                        ) {
-                            Text("روح له", fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            IconButton(
+                                onClick = {
+                                    val dest = selectedPin ?: return@IconButton
+                                    openOfflineNavApp(context, currentLocation, dest, selectedPinName)
+                                },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(Icons.Default.Directions, contentDescription = "خرائط أوفلاين", tint = Color.White, modifier = Modifier.size(18.dp))
+                            }
+                            Button(
+                                onClick = {
+                                    val dest = selectedPin ?: return@Button
+                                    startNavigationTo(dest, selectedPinName)
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = accentColor),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp),
+                                enabled = !routeLoading
+                            ) {
+                                Text("روح له", fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
+                            }
                         }
                     } else {
-                        IconButton(
-                            onClick = { showSearchDialog = true },
-                            modifier = Modifier.size(30.dp)
-                        ) {
-                            Icon(Icons.Default.Search, contentDescription = "بحث", tint = Color.White, modifier = Modifier.size(18.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = {
+                                    voiceMuted = !voiceMuted
+                                    if (voiceMuted) runCatching { tts.stop() }
+                                    persist()
+                                },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (voiceMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                                    contentDescription = if (voiceMuted) "تشغيل الصوت" else "كتم الصوت",
+                                    tint = if (voiceMuted) Color(0xFFFCA5A5) else Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            IconButton(onClick = { launchVoiceSearch() }, modifier = Modifier.size(30.dp)) {
+                                Icon(Icons.Default.Mic, contentDescription = "بحث صوتي", tint = Color.White, modifier = Modifier.size(18.dp))
+                            }
+                            IconButton(onClick = { showSearchDialog = true }, modifier = Modifier.size(30.dp)) {
+                                Icon(Icons.Default.Search, contentDescription = "بحث", tint = Color.White, modifier = Modifier.size(18.dp))
+                            }
                         }
                     }
                 }
             }
 
-            // Tabbed Media / Bluetooth / Maps Card
+            // QUICK CATEGORY PILLS BAR (matching Maps pill style)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                QuickCategory.entries.forEach { cat ->
+                    val pillBg = if (isNight) Color(0xE61E293B) else Color(0xF5FFFFFF)
+                    val pillContent = if (isNight) Color(0xFFF8FAFC) else Color(0xFF1F2937)
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = pillBg,
+                        shadowElevation = 3.dp,
+                        modifier = Modifier
+                            .border(1.dp, if (isNight) Color(0x4494A3B8) else Color(0x22000000), RoundedCornerShape(50))
+                            .clickable {
+                                searchInitialQuery = cat.label
+                                scope.launch {
+                                    val online = searchPhotonPlaces(cat.query, currentLocation)
+                                        .map { it.copy(category = cat.name) }
+                                    if (online.isNotEmpty()) {
+                                        cachePlaces(online, cat.name)
+                                        searchInitialResults = online
+                                    } else {
+                                        searchInitialResults = filterOfflinePlaces(offlinePlaces, cat.label, cat.name)
+                                        Toast.makeText(context, "أوفلاين: عرض الأماكن المحفوظة", Toast.LENGTH_SHORT).show()
+                                    }
+                                    showSearchDialog = true
+                                }
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(cat.icon, contentDescription = cat.label, tint = pillContent, modifier = Modifier.size(14.dp))
+                            Text(cat.label, color = pillContent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        }
+                    }
+                }
+            }
+
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = panelBg,
                 shadowElevation = 8.dp,
                 modifier = Modifier.border(1.dp, subtleBorder, RoundedCornerShape(18.dp))
             ) {
-                Column(
-                    modifier = Modifier.padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -691,7 +1159,7 @@ fun CarLauncherScreen() {
                                 modifier = Modifier
                                     .weight(1f)
                                     .clip(RoundedCornerShape(9.dp))
-                                    .background(if (selected) Color(0xFF2563EB) else Color.Transparent)
+                                    .background(if (selected) accentColor else Color.Transparent)
                                     .clickable { activeTab = tab }
                                     .padding(vertical = 5.dp),
                                 contentAlignment = Alignment.Center
@@ -764,7 +1232,7 @@ fun CarLauncherScreen() {
                                         isPlayingMock = !isPlayingMock
                                         sendMediaKey(audioManager, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
                                     },
-                                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = Color(0xFF2563EB)),
+                                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = accentColor),
                                     modifier = Modifier.size(38.dp)
                                 ) {
                                     Icon(
@@ -792,16 +1260,14 @@ fun CarLauncherScreen() {
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .background(Color(0xFF2563EB), CircleShape),
+                                    modifier = Modifier.size(30.dp).background(accentColor, CircleShape),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(Icons.Default.Bluetooth, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
                                 }
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text("صوت البلوتوث والوسائط", color = panelText, fontWeight = FontWeight.Bold, fontSize = 11.sp)
-                                    Text("تحكم فوري في الصوت", color = panelText.copy(alpha = 0.7f), fontSize = 10.sp)
+                                    Text("تحكم فوري في مستوى الصوت", color = panelText.copy(alpha = 0.7f), fontSize = 10.sp)
                                 }
                             }
                             Row(
@@ -818,19 +1284,12 @@ fun CarLauncherScreen() {
                                     },
                                     modifier = Modifier.weight(1f)
                                 )
-                                Text(
-                                    text = "${(currentVolume * 100).roundToInt()}%",
-                                    color = panelText,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                Text("${(currentVolume * 100).roundToInt()}%", color = panelText, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                             }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Button(
                                     onClick = { safeLaunch(context, Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = accentColor),
                                     modifier = Modifier.weight(1f).height(32.dp),
                                     contentPadding = PaddingValues(horizontal = 6.dp)
                                 ) {
@@ -849,11 +1308,7 @@ fun CarLauncherScreen() {
 
                         WidgetTab.MAPS -> {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                // Home & Work 1-tap Shortcuts
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Button(
                                         onClick = {
                                             val h = homeLatLng
@@ -881,16 +1336,14 @@ fun CarLauncherScreen() {
                                 }
                                 Button(
                                     onClick = { showSearchDialog = true },
+                                    colors = ButtonDefaults.buttonColors(containerColor = accentColor),
                                     modifier = Modifier.fillMaxWidth().height(34.dp)
                                 ) {
                                     Text("بحث عن شارع أو محل", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                 }
                                 if (activeRoute != null || selectedPin != null) {
                                     OutlinedButton(
-                                        onClick = {
-                                            activeRoute = null
-                                            selectedPin = null
-                                        },
+                                        onClick = { activeRoute = null; selectedPin = null },
                                         modifier = Modifier.fillMaxWidth().height(32.dp),
                                         contentPadding = PaddingValues(0.dp)
                                     ) {
@@ -904,49 +1357,82 @@ fun CarLauncherScreen() {
             }
         }
 
-        // SPEEDOMETER (Bottom Start / Right)
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = panelBg,
-            shadowElevation = 8.dp,
+        // SPEEDOMETER + TRIP COMPUTER (Bottom Start / Right)
+        Row(
             modifier = Modifier
                 .align(Alignment.BottomStart)
-                .padding(start = 18.dp, bottom = 92.dp)
-                .border(1.dp, subtleBorder, RoundedCornerShape(20.dp))
-                .clickable {
-                    followCar = true
-                    mapRef?.animateCamera(
-                        CameraUpdateFactory.newCameraPosition(
-                            CameraPosition.Builder()
-                                .target(currentLocation)
-                                .zoom(if (is3DView) 16.8 else 15.2)
-                                .tilt(if (is3DView) 58.0 else 0.0)
-                                .bearing(if (is3DView) currentBearing.toDouble() else 0.0)
-                                .build()
+                .padding(start = 18.dp, bottom = 92.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.Bottom
+        ) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = if (isOverSpeed) Color(0xDD991B1B) else panelBg,
+                shadowElevation = 8.dp,
+                modifier = Modifier
+                    .border(2.dp, if (isOverSpeed) Color(0xFFEF4444) else subtleBorder, RoundedCornerShape(20.dp))
+                    .clickable {
+                        followCar = true
+                        mapRef?.animateCamera(
+                            CameraUpdateFactory.newCameraPosition(
+                                CameraPosition.Builder()
+                                    .target(currentLocation)
+                                    .zoom(if (is3DView) 16.8 else 15.2)
+                                    .tilt(if (is3DView) 58.0 else 0.0)
+                                    .bearing(if (is3DView) currentBearing.toDouble() else 0.0)
+                                    .build()
+                            )
                         )
+                    }
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = speedKmh.toString(),
+                        fontSize = 34.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = if (isOverSpeed) Color.White else panelText
+                    )
+                    Text(
+                        text = if (isOverSpeed) "تجاوزت $speedLimit!" else "كم/س",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isOverSpeed) Color(0xFFFEE2E2) else panelText.copy(alpha = 0.7f)
                     )
                 }
-        ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
+            }
+
+            // Trip Computer Pill
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = panelBg,
+                modifier = Modifier
+                    .border(1.dp, subtleBorder, RoundedCornerShape(16.dp))
+                    .clickable {
+                        tripDistanceKm = 0.0
+                        tripStartTimeMs = System.currentTimeMillis()
+                        Toast.makeText(context, "تم تصفير بيانات الرحلة", Toast.LENGTH_SHORT).show()
+                    }
             ) {
-                Text(
-                    text = speedKmh.toString(),
-                    fontSize = 34.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = panelText
-                )
-                Text(
-                    text = "كم/س",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = panelText.copy(alpha = 0.7f)
-                )
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Text(
+                        text = String.format(Locale.US, "الرحلة: %.1f كم", tripDistanceKm),
+                        color = panelText,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "المدة: $tripMinutes د • اضغط للتصفير",
+                        color = panelText.copy(alpha = 0.7f),
+                        fontSize = 9.sp
+                    )
+                }
             }
         }
 
-        // RECENTER BUTTON (Bottom End / Left)
+        // RECENTER BUTTON
         if (wallpaperMode == WallpaperMode.MAP) {
             FloatingActionButton(
                 onClick = {
@@ -963,7 +1449,7 @@ fun CarLauncherScreen() {
                     )
                 },
                 containerColor = panelBg,
-                contentColor = Color(0xFF2563EB),
+                contentColor = accentColor,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(end = 18.dp, bottom = 92.dp)
@@ -1002,6 +1488,9 @@ fun CarLauncherScreen() {
                     DockButton("الهاتف", Icons.Default.Call, Color(0xFF16A34A), iconTheme, panelText) {
                         safeLaunch(context, Intent(Intent.ACTION_DIAL))
                     }
+                    DockButton("الواجهات", Icons.Default.Palette, accentColor, iconTheme, panelText) {
+                        showThemePicker = true
+                    }
                     DockButton("التطبيقات", Icons.Default.Apps, Color(0xFF7C3AED), iconTheme, panelText) {
                         showAppsDrawer = true
                     }
@@ -1014,9 +1503,6 @@ fun CarLauncherScreen() {
                     DockButton("بلوتوث", Icons.Default.Bluetooth, Color(0xFF2563EB), iconTheme, panelText) {
                         activeTab = WidgetTab.BLUETOOTH
                     }
-                    DockButton("الموسيقى", Icons.Default.MusicNote, Color(0xFFEC4899), iconTheme, panelText) {
-                        safeLaunch(context, Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_MUSIC))
-                    }
                     DockButton("يوتيوب", Icons.Default.PlayCircleFilled, Color(0xFFEF4444), iconTheme, panelText) {
                         activeTab = WidgetTab.YOUTUBE
                     }
@@ -1024,10 +1510,32 @@ fun CarLauncherScreen() {
             }
         }
 
+        // VISUAL THEME PICKER ("اختر شكل شاشة سيارتك")
+        if (showThemePicker) {
+            ThemePickerDialog(
+                currentSkin = skin,
+                onSelectSkin = { chosen ->
+                    skin = chosen
+                    wallpaperMode = if (chosen.usesMapByDefault) WallpaperMode.MAP else WallpaperMode.SKIN_BG
+                    persist()
+                    showThemePicker = false
+                },
+                onDismiss = { showThemePicker = false }
+            )
+        }
+
         if (showSearchDialog) {
             PlaceSearchDialog(
                 nearLocation = currentLocation,
-                onDismiss = { showSearchDialog = false },
+                initialQuery = searchInitialQuery,
+                initialResults = searchInitialResults,
+                offlinePlaces = offlinePlaces,
+                onCacheResults = { cachePlaces(it) },
+                onDismiss = {
+                    showSearchDialog = false
+                    searchInitialQuery = ""
+                    searchInitialResults = emptyList()
+                },
                 onSelectPlace = { place ->
                     showSearchDialog = false
                     wallpaperMode = WallpaperMode.MAP
@@ -1053,10 +1561,32 @@ fun CarLauncherScreen() {
                 themeMode = themeMode,
                 wallpaperMode = wallpaperMode,
                 iconTheme = iconTheme,
+                carMarkerStyle = carMarkerStyle,
+                carMarkerColor = carMarkerColor,
+                duaEnabled = duaEnabled,
+                speedLimit = speedLimit,
                 onDismiss = { showSettings = false },
+                onCarStyleChange = { carMarkerStyle = it; persist() },
+                onCarColorChange = { carMarkerColor = it; persist() },
+                onDuaEnabledChange = { duaEnabled = it; persist() },
+                onReplayDua = { showDuaBanner = true; speakArabic(travelDuaText, ignoreMute = true) },
                 onThemeModeChange = { themeMode = it; persist() },
-                onWallpaperChange = { wallpaperMode = it; persist() },
+                onWallpaperChange = {
+                    if (it == WallpaperMode.CUSTOM && customWpBitmap == null) {
+                        imagePicker.launch("image/*")
+                    } else {
+                        wallpaperMode = it
+                        persist()
+                    }
+                },
+                onPickCustomPhoto = { imagePicker.launch("image/*") },
                 onIconThemeChange = { iconTheme = it; persist() },
+                onSpeedLimitChange = { speedLimit = it; persist() },
+                offlineDownloading = offlineDownloading,
+                offlineProgress = offlineProgress,
+                offlineStatusText = offlineStatusText,
+                offlinePlacesCount = offlinePlaces.size,
+                onDownloadOfflineArea = { downloadOfflineArea() },
                 onSaveHomeHere = { saveHome(selectedPin ?: currentLocation) },
                 onSaveWorkHere = { saveWork(selectedPin ?: currentLocation) }
             )
@@ -1086,11 +1616,89 @@ fun CarLauncherScreen() {
 }
 
 @Composable
+fun ThemePickerDialog(
+    currentSkin: LauncherSkin,
+    onSelectSkin: (LauncherSkin) -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(26.dp),
+            color = Color(0xFF0B1120),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 460.dp)
+                .border(1.dp, Color(0x3394A3B8), RoundedCornerShape(26.dp))
+        ) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("اختر شكل شاشة سيارتك", color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White)
+                    }
+                }
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(2),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(LauncherSkin.entries) { item ->
+                        val selected = item == currentSkin
+                        Column(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(Color(0xFF1E293B))
+                                .border(if (selected) 2.5.dp else 1.dp, if (selected) item.accent else Color(0x33FFFFFF), RoundedCornerShape(18.dp))
+                                .clickable { onSelectSkin(item) }
+                                .padding(8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(74.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Brush.linearGradient(listOf(item.bgTop, item.bgBottom))),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "10:10",
+                                    color = if (item.isDark) Color.White else Color(0xFF0F172A),
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 20.sp
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(bottom = 6.dp)
+                                        .width(44.dp)
+                                        .height(6.dp)
+                                        .background(item.accent, RoundedCornerShape(50))
+                                )
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Text(item.label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Text(item.subtitle, color = Color(0xFF94A3B8), fontSize = 10.sp, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun Real3DMapView(
     isNight: Boolean,
     is3DView: Boolean,
     carLocation: LatLng,
     carBearing: Float,
+    carMarkerStyle: CarMarkerStyle,
+    carMarkerColor: CarMarkerColor,
     selectedPin: LatLng?,
     activeRouteGeoJson: String?,
     onMapReady: (MapLibreMap) -> Unit,
@@ -1108,7 +1716,7 @@ fun Real3DMapView(
         "https://tiles.openfreemap.org/styles/liberty"
     }
 
-    val carArrowBmp = remember { createCarArrowBitmap() }
+    val carArrowBmp = remember(carMarkerStyle, carMarkerColor) { createCarMarkerBitmap(carMarkerStyle, carMarkerColor.hex) }
     val redPinBmp = remember { createRedPinBitmap() }
 
     DisposableEffect(lifecycleOwner) {
@@ -1126,12 +1734,30 @@ fun Real3DMapView(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(styleUrl, mapRef) {
+    val bundledMbtilesPath = remember { prepareBundledMbtiles(context) }
+
+    LaunchedEffect(styleUrl, mapRef, isNight) {
         val map = mapRef ?: return@LaunchedEffect
-        map.setStyle(Style.Builder().fromUri(styleUrl)) { style ->
-            add3DBuildingsLayer(style, isNight)
+        val online = isNetworkAvailable(context)
+        val styleBuilder = if (!online && bundledMbtilesPath != null) {
+            Style.Builder().fromJson(buildOfflineVectorStyleJson(bundledMbtilesPath, isNight))
+        } else {
+            Style.Builder().fromUri(styleUrl)
+        }
+        map.setStyle(styleBuilder) { style ->
+            if (online) {
+                add3DBuildingsLayer(style, isNight)
+            }
             setupDynamicLayers(style, carArrowBmp, redPinBmp, carLocation, carBearing, selectedPin, activeRouteGeoJson)
             loadedStyle = style
+        }
+    }
+
+    LaunchedEffect(carArrowBmp, loadedStyle) {
+        val style = loadedStyle ?: return@LaunchedEffect
+        try {
+            style.addImage("mojassam-car-arrow", carArrowBmp)
+        } catch (_: Exception) {
         }
     }
 
@@ -1247,56 +1873,90 @@ private fun add3DBuildingsLayer(style: Style, isNight: Boolean) {
     style.addLayer(layer)
 }
 
-private fun createCarArrowBitmap(): Bitmap {
-    val size = 128
+private fun createCarMarkerBitmap(style: CarMarkerStyle, colorHex: String): Bitmap {
+    val size = 140
     val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bmp)
     val cx = size / 2f
     val cy = size / 2f
+    val mainColor = AndroidColor.parseColor(colorHex)
 
     val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = AndroidColor.argb(65, 37, 99, 235)
+        color = AndroidColor.argb(65, AndroidColor.red(mainColor), AndroidColor.green(mainColor), AndroidColor.blue(mainColor))
         style = Paint.Style.FILL
     }
-    canvas.drawCircle(cx, cy, 52f, glowPaint)
+    canvas.drawCircle(cx, cy, 56f, glowPaint)
 
-    val whitePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = AndroidColor.WHITE
+    val whitePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = AndroidColor.WHITE; style = Paint.Style.FILL }
+    val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = mainColor; style = Paint.Style.FILL }
+    val darkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = AndroidColor.rgb(
+            (AndroidColor.red(mainColor) * 0.72f).toInt(),
+            (AndroidColor.green(mainColor) * 0.72f).toInt(),
+            (AndroidColor.blue(mainColor) * 0.72f).toInt()
+        )
         style = Paint.Style.FILL
     }
-    val outerPath = Path().apply {
-        moveTo(cx, cy - 42f)
-        lineTo(cx + 32f, cy + 32f)
-        lineTo(cx, cy + 16f)
-        lineTo(cx - 32f, cy + 32f)
-        close()
-    }
-    canvas.drawPath(outerPath, whitePaint)
+    val glassPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = AndroidColor.parseColor("#0F172A"); style = Paint.Style.FILL }
+    val headlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = AndroidColor.parseColor("#FEF08A"); style = Paint.Style.FILL }
+    val taillightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = AndroidColor.parseColor("#DC2626"); style = Paint.Style.FILL }
 
-    val rightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = AndroidColor.parseColor("#1D4ED8")
-        style = Paint.Style.FILL
-    }
-    val rightPath = Path().apply {
-        moveTo(cx, cy - 34f)
-        lineTo(cx + 24f, cy + 24f)
-        lineTo(cx, cy + 10f)
-        close()
-    }
-    canvas.drawPath(rightPath, rightPaint)
+    when (style) {
+        CarMarkerStyle.ARROW -> {
+            val outer = Path().apply {
+                moveTo(cx, cy - 44f)
+                lineTo(cx + 34f, cy + 34f)
+                lineTo(cx, cy + 16f)
+                lineTo(cx - 34f, cy + 34f)
+                close()
+            }
+            canvas.drawPath(outer, whitePaint)
+            val right = Path().apply {
+                moveTo(cx, cy - 35f); lineTo(cx + 25f, cy + 25f); lineTo(cx, cy + 10f); close()
+            }
+            val left = Path().apply {
+                moveTo(cx, cy - 35f); lineTo(cx - 25f, cy + 25f); lineTo(cx, cy + 10f); close()
+            }
+            canvas.drawPath(right, darkPaint)
+            canvas.drawPath(left, bodyPaint)
+        }
 
-    val leftPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = AndroidColor.parseColor("#3B82F6")
-        style = Paint.Style.FILL
-    }
-    val leftPath = Path().apply {
-        moveTo(cx, cy - 34f)
-        lineTo(cx - 24f, cy + 24f)
-        lineTo(cx, cy + 10f)
-        close()
-    }
-    canvas.drawPath(leftPath, leftPaint)
+        CarMarkerStyle.SEDAN -> {
+            canvas.drawRoundRect(cx - 28f, cy - 52f, cx + 28f, cy + 52f, 20f, 20f, whitePaint)
+            canvas.drawRoundRect(cx - 24f, cy - 48f, cx + 24f, cy + 48f, 17f, 17f, bodyPaint)
+            canvas.drawRoundRect(cx - 19f, cy - 22f, cx + 19f, cy - 4f, 6f, 6f, glassPaint)
+            canvas.drawRoundRect(cx - 17f, cy + 18f, cx + 17f, cy + 32f, 5f, 5f, glassPaint)
+            canvas.drawRoundRect(cx - 17f, cy - 6f, cx + 17f, cy + 19f, 5f, 5f, darkPaint)
+            canvas.drawRect(cx - 18f, cy - 47f, cx - 8f, cy - 42f, headlightPaint)
+            canvas.drawRect(cx + 8f, cy - 47f, cx + 18f, cy - 42f, headlightPaint)
+            canvas.drawRect(cx - 18f, cy + 42f, cx - 8f, cy + 46f, taillightPaint)
+            canvas.drawRect(cx + 8f, cy + 42f, cx + 18f, cy + 46f, taillightPaint)
+        }
 
+        CarMarkerStyle.SUV -> {
+            canvas.drawRoundRect(cx - 32f, cy - 54f, cx + 32f, cy + 54f, 16f, 16f, whitePaint)
+            canvas.drawRoundRect(cx - 28f, cy - 50f, cx + 28f, cy + 50f, 13f, 13f, bodyPaint)
+            canvas.drawRoundRect(cx - 21f, cy - 24f, cx + 21f, cy - 6f, 5f, 5f, glassPaint)
+            canvas.drawRoundRect(cx - 21f, cy - 7f, cx + 21f, cy + 36f, 6f, 6f, darkPaint)
+            canvas.drawRect(cx - 17f, cy - 4f, cx - 13f, cy + 32f, whitePaint)
+            canvas.drawRect(cx + 13f, cy - 4f, cx + 17f, cy + 32f, whitePaint)
+            canvas.drawRect(cx - 22f, cy - 49f, cx - 10f, cy - 44f, headlightPaint)
+            canvas.drawRect(cx + 10f, cy - 49f, cx + 22f, cy - 44f, headlightPaint)
+            canvas.drawRect(cx - 22f, cy + 45f, cx - 10f, cy + 49f, taillightPaint)
+            canvas.drawRect(cx + 10f, cy + 45f, cx + 22f, cy + 49f, taillightPaint)
+        }
+
+        CarMarkerStyle.SPORT -> {
+            canvas.drawRoundRect(cx - 29f, cy - 54f, cx + 29f, cy + 54f, 24f, 24f, whitePaint)
+            canvas.drawRoundRect(cx - 25f, cy - 50f, cx + 25f, cy + 50f, 20f, 20f, bodyPaint)
+            canvas.drawRect(cx - 3f, cy - 50f, cx + 3f, cy + 50f, whitePaint)
+            canvas.drawRoundRect(cx - 19f, cy - 20f, cx + 19f, cy + 2f, 10f, 10f, glassPaint)
+            canvas.drawRoundRect(cx - 16f, cy + 2f, cx + 16f, cy + 22f, 6f, 6f, darkPaint)
+            canvas.drawRoundRect(cx - 24f, cy + 38f, cx + 24f, cy + 45f, 3f, 3f, glassPaint)
+            canvas.drawRect(cx - 19f, cy - 49f, cx - 8f, cy - 44f, headlightPaint)
+            canvas.drawRect(cx + 8f, cy - 49f, cx + 19f, cy - 44f, headlightPaint)
+        }
+    }
     return bmp
 }
 
@@ -1359,21 +2019,10 @@ fun DockButton(
     onClick: () -> Unit
 ) {
     val bgModifier = when (theme) {
-        IconTheme.DEFAULT -> Modifier
-            .shadow(4.dp, RoundedCornerShape(14.dp))
-            .background(accent, RoundedCornerShape(14.dp))
-        IconTheme.GLASS -> Modifier
-            .background(Color.White.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
-            .border(1.dp, Color.White.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
-        IconTheme.GOLD -> Modifier
-            .background(
-                Brush.linearGradient(listOf(Color(0xFFFDE68A), Color(0xFFD97706), Color(0xFF78350F))),
-                RoundedCornerShape(14.dp)
-            )
-            .border(1.dp, Color(0xFFFEF3C7), RoundedCornerShape(14.dp))
-        IconTheme.NEON -> Modifier
-            .background(Color(0xFF0F172A), RoundedCornerShape(14.dp))
-            .border(2.dp, accent, RoundedCornerShape(14.dp))
+        IconTheme.DEFAULT -> Modifier.shadow(4.dp, RoundedCornerShape(14.dp)).background(accent, RoundedCornerShape(14.dp))
+        IconTheme.GLASS -> Modifier.background(Color.White.copy(alpha = 0.25f), RoundedCornerShape(14.dp)).border(1.dp, Color.White.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
+        IconTheme.GOLD -> Modifier.background(Brush.linearGradient(listOf(Color(0xFFFDE68A), Color(0xFFD97706), Color(0xFF78350F))), RoundedCornerShape(14.dp)).border(1.dp, Color(0xFFFEF3C7), RoundedCornerShape(14.dp))
+        IconTheme.NEON -> Modifier.background(Color(0xFF0F172A), RoundedCornerShape(14.dp)).border(2.dp, accent, RoundedCornerShape(14.dp))
     }
 
     val tint = when (theme) {
@@ -1383,15 +2032,9 @@ fun DockButton(
         IconTheme.NEON -> accent
     }
 
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.clickable(onClick = onClick)
-    ) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.clickable(onClick = onClick)) {
         Box(
-            modifier = Modifier
-                .size(44.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .then(bgModifier),
+            modifier = Modifier.size(44.dp).clip(RoundedCornerShape(14.dp)).then(bgModifier),
             contentAlignment = Alignment.Center
         ) {
             Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(23.dp))
@@ -1404,36 +2047,31 @@ fun DockButton(
 @Composable
 fun PlaceSearchDialog(
     nearLocation: LatLng,
+    initialQuery: String = "",
+    initialResults: List<SearchPlace> = emptyList(),
+    offlinePlaces: List<SearchPlace> = emptyList(),
+    onCacheResults: (List<SearchPlace>) -> Unit = {},
     onDismiss: () -> Unit,
     onSelectPlace: (SearchPlace) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    var query by remember { mutableStateOf("") }
-    var results by remember { mutableStateOf<List<SearchPlace>>(emptyList()) }
+    var query by remember(initialQuery) { mutableStateOf(initialQuery) }
+    var results by remember(initialResults) {
+        mutableStateOf(if (initialResults.isNotEmpty()) initialResults else offlinePlaces.take(10))
+    }
     var loading by remember { mutableStateOf(false) }
+    var showingOffline by remember(initialResults) { mutableStateOf(initialResults.isEmpty() && offlinePlaces.isNotEmpty()) }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
             shape = RoundedCornerShape(24.dp),
             color = Color(0xFF0F172A),
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 420.dp)
-                .border(1.dp, Color(0x3394A3B8), RoundedCornerShape(24.dp))
+            modifier = Modifier.fillMaxWidth().heightIn(max = 440.dp).border(1.dp, Color(0x3394A3B8), RoundedCornerShape(24.dp))
         ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("بحث عن مكان أو شارع", color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 16.sp)
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White)
-                    }
+                    IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White) }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
@@ -1447,31 +2085,52 @@ fun PlaceSearchDialog(
                         onClick = {
                             if (query.isBlank()) return@Button
                             loading = true
+                            showingOffline = false
                             scope.launch {
-                                results = searchPhotonPlaces(query, nearLocation)
+                                val online = searchPhotonPlaces(query, nearLocation)
+                                if (online.isNotEmpty()) {
+                                    onCacheResults(online)
+                                    results = online
+                                } else {
+                                    results = filterOfflinePlaces(offlinePlaces, query)
+                                    showingOffline = true
+                                }
                                 loading = false
                             }
                         },
                         enabled = !loading
+                    ) { Text(if (loading) "..." else "بحث") }
+                }
+                if (query.isNotBlank()) {
+                    val ctx = LocalContext.current
+                    OutlinedButton(
+                        onClick = { openOfflineNavSearch(ctx, query) },
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(if (loading) "..." else "بحث")
+                        Icon(Icons.Default.Directions, contentDescription = null, tint = Color(0xFF34D399), modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("مسار أوفلاين عبر Organic Maps / OsmAnd", color = Color(0xFF34D399), fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
+                }
+                if (showingOffline) {
+                    Text("أماكن محفوظة (تعمل بدون إنترنت):", color = Color(0xFF34D399), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                 }
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(results) { place ->
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = Color(0xFF1E293B),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onSelectPlace(place) }
+                            modifier = Modifier.fillMaxWidth().clickable { onSelectPlace(place) }
                         ) {
                             Column(modifier = Modifier.padding(12.dp)) {
                                 Text(place.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                if (place.subtitle.isNotBlank()) {
-                                    Text(place.subtitle, color = Color(0xFF94A3B8), fontSize = 11.sp)
-                                }
+                                if (place.subtitle.isNotBlank()) Text(place.subtitle, color = Color(0xFF94A3B8), fontSize = 11.sp)
                             }
+                        }
+                    }
+                    if (!loading && results.isEmpty()) {
+                        item {
+                            Text("مفيش نتائج محفوظة — جرّب مع إنترنت أول مرة علشان يتخزن تلقائي", color = Color(0xFF94A3B8), fontSize = 11.sp)
                         }
                     }
                 }
@@ -1486,10 +2145,25 @@ fun SettingsDialog(
     themeMode: ThemeMode,
     wallpaperMode: WallpaperMode,
     iconTheme: IconTheme,
+    carMarkerStyle: CarMarkerStyle,
+    carMarkerColor: CarMarkerColor,
+    duaEnabled: Boolean,
+    speedLimit: Int,
     onDismiss: () -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     onWallpaperChange: (WallpaperMode) -> Unit,
+    onPickCustomPhoto: () -> Unit,
     onIconThemeChange: (IconTheme) -> Unit,
+    onCarStyleChange: (CarMarkerStyle) -> Unit,
+    onCarColorChange: (CarMarkerColor) -> Unit,
+    onDuaEnabledChange: (Boolean) -> Unit,
+    onReplayDua: () -> Unit,
+    onSpeedLimitChange: (Int) -> Unit,
+    offlineDownloading: Boolean = false,
+    offlineProgress: Int = 0,
+    offlineStatusText: String = "",
+    offlinePlacesCount: Int = 0,
+    onDownloadOfflineArea: () -> Unit = {},
     onSaveHomeHere: () -> Unit,
     onSaveWorkHere: () -> Unit
 ) {
@@ -1499,84 +2173,120 @@ fun SettingsDialog(
         Surface(
             shape = RoundedCornerShape(24.dp),
             color = Color(0xFF0F172A),
-            modifier = Modifier
-                .fillMaxWidth()
-                .border(1.dp, Color(0x3394A3B8), RoundedCornerShape(24.dp))
+            modifier = Modifier.fillMaxWidth().heightIn(max = 500.dp).border(1.dp, Color(0x3394A3B8), RoundedCornerShape(24.dp))
         ) {
-            Column(
-                modifier = Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("إعدادات لانشراتي مجسّم", color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 17.sp)
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White)
+            LazyColumn(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                item {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("إعدادات لانشراتي مجسّم", color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 17.sp)
+                        IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White) }
                     }
                 }
-
-                Text("الوضع النهاري / الليلي", color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ThemeMode.entries.forEach { m ->
-                        FilterChip(
-                            selected = themeMode == m,
-                            onClick = { onThemeModeChange(m) },
-                            label = { Text(m.label, fontSize = 12.sp) }
+                item {
+                    Text("الوضع النهاري / الليلي", color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ThemeMode.entries.forEach { m ->
+                            FilterChip(selected = themeMode == m, onClick = { onThemeModeChange(m) }, label = { Text(m.label, fontSize = 12.sp) })
+                        }
+                    }
+                }
+                item {
+                    Text("الخلفية", color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        WallpaperMode.entries.forEach { mode ->
+                            FilterChip(selected = wallpaperMode == mode, onClick = { onWallpaperChange(mode) }, label = { Text(mode.label, fontSize = 12.sp) })
+                        }
+                    }
+                    OutlinedButton(onClick = onPickCustomPhoto, modifier = Modifier.fillMaxWidth()) {
+                        Text("اختيار صورة من جهازك كخلفية", color = Color.White, fontSize = 12.sp)
+                    }
+                }
+                item {
+                    Text("شكل الأيقونات", color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        IconTheme.entries.forEach { t ->
+                            FilterChip(selected = iconTheme == t, onClick = { onIconThemeChange(t) }, label = { Text(t.label, fontSize = 12.sp) })
+                        }
+                    }
+                }
+                item {
+                    Text("شكل علامة العربية على الخريطة", color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CarMarkerStyle.entries.forEach { st ->
+                            FilterChip(selected = carMarkerStyle == st, onClick = { onCarStyleChange(st) }, label = { Text(st.label, fontSize = 11.sp) })
+                        }
+                    }
+                    Text("لون علامة العربية", color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CarMarkerColor.entries.forEach { col ->
+                            FilterChip(selected = carMarkerColor == col, onClick = { onCarColorChange(col) }, label = { Text(col.label, fontSize = 11.sp) })
+                        }
+                    }
+                }
+                item {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("نطق دعاء الركوب عند التشغيل", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            TextButton(onClick = onReplayDua) { Text("تجربة", fontSize = 11.sp) }
+                            Switch(checked = duaEnabled, onCheckedChange = onDuaEnabledChange)
+                        }
+                    }
+                }
+                item {
+                    Text("تنبيه السرعة القصوى (كم/س)", color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(0, 60, 80, 100, 120).forEach { lim ->
+                            FilterChip(
+                                selected = speedLimit == lim,
+                                onClick = { onSpeedLimitChange(lim) },
+                                label = { Text(if (lim == 0) "إيقاف" else "$lim", fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                }
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("الخريطة والأماكن أوفلاين (بدون إنترنت)", color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Button(
+                            onClick = onDownloadOfflineArea,
+                            enabled = !offlineDownloading,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (offlineDownloading) "جاري تحميل الخريطة... $offlineProgress%" else "تحميل خريطة منطقتك أوفلاين (15 كم)",
+                                fontSize = 12.sp
+                            )
+                        }
+                        if (offlineDownloading) {
+                            LinearProgressIndicator(
+                                progress = { offlineProgress / 100f },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        Text(
+                            text = "$offlineStatusText • أماكن محفوظة: $offlinePlacesCount",
+                            color = Color(0xFF34D399),
+                            fontSize = 11.sp
                         )
                     }
                 }
-
-                Text("الخلفية", color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    WallpaperMode.entries.forEach { mode ->
-                        FilterChip(
-                            selected = wallpaperMode == mode,
-                            onClick = { onWallpaperChange(mode) },
-                            label = { Text(mode.label, fontSize = 12.sp) }
+                item {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = onSaveHomeHere, modifier = Modifier.weight(1f)) { Text("حفظ البيت هنا", fontSize = 11.sp) }
+                        Button(onClick = onSaveWorkHere, modifier = Modifier.weight(1f)) { Text("حفظ العمل هنا", fontSize = 11.sp) }
+                    }
+                }
+                item {
+                    OutlinedButton(
+                        onClick = { safeLaunch(context, Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (hasNotifAccess) "قراءة اسم الأغنية مفعّلة" else "تفعيل قراءة اسم الأغنية (YouTube/Music)",
+                            color = if (hasNotifAccess) Color(0xFF34D399) else Color.White,
+                            fontSize = 12.sp
                         )
                     }
-                }
-
-                Text("شكل الأيقونات", color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    IconTheme.entries.forEach { t ->
-                        FilterChip(
-                            selected = iconTheme == t,
-                            onClick = { onIconThemeChange(t) },
-                            label = { Text(t.label, fontSize = 12.sp) }
-                        )
-                    }
-                }
-
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = onSaveHomeHere, modifier = Modifier.weight(1f)) {
-                        Text("حفظ البيت هنا", fontSize = 11.sp)
-                    }
-                    Button(onClick = onSaveWorkHere, modifier = Modifier.weight(1f)) {
-                        Text("حفظ العمل هنا", fontSize = 11.sp)
-                    }
-                }
-
-                OutlinedButton(
-                    onClick = {
-                        safeLaunch(context, Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = if (hasNotifAccess) "قراءة اسم الأغنية مفعّلة" else "تفعيل قراءة اسم الأغنية (YouTube/Music)",
-                        color = if (hasNotifAccess) Color(0xFF34D399) else Color.White,
-                        fontSize = 12.sp
-                    )
                 }
             }
         }
@@ -1584,11 +2294,7 @@ fun SettingsDialog(
 }
 
 @Composable
-fun AppsDrawerDialog(
-    context: Context,
-    onLaunchApp: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
+fun AppsDrawerDialog(context: Context, onLaunchApp: (String) -> Unit, onDismiss: () -> Unit) {
     val apps = remember {
         val pm = context.packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -1598,23 +2304,11 @@ fun AppsDrawerDialog(
     }
 
     Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = Color(0xFF0F172A),
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 420.dp)
-        ) {
+        Surface(shape = RoundedCornerShape(24.dp), color = Color(0xFF0F172A), modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
             Column(modifier = Modifier.padding(16.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("كل التطبيقات (${apps.size})", color = Color.White, fontWeight = FontWeight.ExtraBold)
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White)
-                    }
+                    IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White) }
                 }
                 LazyVerticalGrid(
                     columns = GridCells.Adaptive(minSize = 110.dp),
@@ -1635,15 +2329,7 @@ fun AppsDrawerDialog(
                                 onDismiss()
                             }
                         ) {
-                            Text(
-                                text = app.label,
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.padding(12.dp)
-                            )
+                            Text(app.label, color = Color.White, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center, modifier = Modifier.padding(12.dp))
                         }
                     }
                 }
@@ -1673,38 +2359,17 @@ fun RecentAppsDialog(
     }
 
     Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = Color(0xFF0F172A),
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 360.dp)
-        ) {
+        Surface(shape = RoundedCornerShape(24.dp), color = Color(0xFF0F172A), modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("التطبيقات المفتوحة (${apps.size})", color = Color.White, fontWeight = FontWeight.ExtraBold)
                     Row {
-                        if (apps.isNotEmpty()) {
-                            TextButton(onClick = onClear) {
-                                Text("مسح", color = Color(0xFFF87171))
-                            }
-                        }
-                        IconButton(onClick = onDismiss) {
-                            Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White)
-                        }
+                        if (apps.isNotEmpty()) TextButton(onClick = onClear) { Text("مسح", color = Color(0xFFF87171)) }
+                        IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White) }
                     }
                 }
                 if (apps.isEmpty()) {
-                    Text(
-                        text = "افتح أي تطبيق من قائمة التطبيقات وسيظهر هنا للتبديل السريع.",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 13.sp,
-                        modifier = Modifier.padding(vertical = 18.dp)
-                    )
+                    Text("افتح أي تطبيق من قائمة التطبيقات وسيظهر هنا للتبديل السريع.", color = Color(0xFF94A3B8), fontSize = 13.sp, modifier = Modifier.padding(vertical = 18.dp))
                 } else {
                     LazyVerticalGrid(
                         columns = GridCells.Adaptive(minSize = 115.dp),
@@ -1724,15 +2389,7 @@ fun RecentAppsDialog(
                                     onDismiss()
                                 }
                             ) {
-                                Text(
-                                    text = app.label,
-                                    color = Color.White,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 2,
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier.padding(14.dp)
-                                )
+                                Text(app.label, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 2, textAlign = TextAlign.Center, modifier = Modifier.padding(14.dp))
                             }
                         }
                     }
@@ -1742,12 +2399,29 @@ fun RecentAppsDialog(
     }
 }
 
-private fun wallpaperBrush(mode: WallpaperMode): Brush = when (mode) {
-    WallpaperMode.DESERT -> Brush.verticalGradient(listOf(Color(0xFF1E293B), Color(0xFFB45309), Color(0xFF29180C)))
-    WallpaperMode.SUNSET -> Brush.verticalGradient(listOf(Color(0xFF312E81), Color(0xFFBE123C), Color(0xFFEA580C), Color(0xFF0C1F38)))
-    WallpaperMode.AURORA -> Brush.verticalGradient(listOf(Color(0xFF020617), Color(0xFF065F46), Color(0xFF022C22)))
-    WallpaperMode.LIGHT -> Brush.linearGradient(listOf(Color(0xFFF8FAFC), Color(0xFFE2E8F0)))
-    WallpaperMode.MAP -> Brush.verticalGradient(listOf(Color(0xFFE2E8F0), Color(0xFFCBD5E1)))
+private fun wallpaperBrush(mode: WallpaperMode, skin: LauncherSkin, isNight: Boolean): Brush = when (mode) {
+    WallpaperMode.SKIN_BG -> if (isNight) {
+        Brush.linearGradient(listOf(skin.bgTop, skin.bgBottom))
+    } else {
+        Brush.linearGradient(listOf(Color(0xFFF8FAFC), skin.accent.copy(alpha = 0.24f), Color(0xFFE2E8F0)))
+    }
+    WallpaperMode.DESERT -> Brush.verticalGradient(
+        if (isNight) listOf(Color(0xFF1E293B), Color(0xFFB45309), Color(0xFF29180C))
+        else listOf(Color(0xFFFEF3C7), Color(0xFFF59E0B), Color(0xFFFDE68A))
+    )
+    WallpaperMode.SUNSET -> Brush.verticalGradient(
+        if (isNight) listOf(Color(0xFF312E81), Color(0xFFBE123C), Color(0xFFEA580C), Color(0xFF0C1F38))
+        else listOf(Color(0xFFFFEDD5), Color(0xFFFB923C), Color(0xFFF43F5E))
+    )
+    WallpaperMode.AURORA -> Brush.verticalGradient(
+        if (isNight) listOf(Color(0xFF020617), Color(0xFF065F46), Color(0xFF022C22))
+        else listOf(Color(0xFFECFDF5), Color(0xFF6EE7B7), Color(0xFFBAE6FD))
+    )
+    else -> if (isNight) {
+        Brush.linearGradient(listOf(skin.bgTop, skin.bgBottom))
+    } else {
+        Brush.linearGradient(listOf(Color(0xFFF8FAFC), Color(0xFFE2E8F0)))
+    }
 }
 
 private fun safeLaunch(context: Context, intent: Intent) {
@@ -1760,27 +2434,22 @@ private fun safeLaunch(context: Context, intent: Intent) {
 }
 
 private fun getTimeText(): String = SimpleDateFormat("hh:mm a", Locale("ar")).format(Date())
-
 private fun getGregorianDate(): String = SimpleDateFormat("EEEE d MMMM", Locale("ar")).format(Date())
 
 private fun getHijriDate(): String {
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
         try {
-            val hijri = HijrahDate.now()
             val fmt = DateTimeFormatter.ofPattern("d MMMM yyyy", Locale("ar"))
-            fmt.format(hijri) + " هـ"
+            fmt.format(HijrahDate.now()) + " هـ"
         } catch (_: Exception) {
             ""
         }
-    } else {
-        ""
-    }
+    } else ""
 }
 
 private fun computeIsNight(lat: Double, lng: Double): Boolean {
     val cal = Calendar.getInstance()
     val hour = cal.get(Calendar.HOUR_OF_DAY) + cal.get(Calendar.MINUTE) / 60.0
-    // Approximate solar sunrise/sunset using day of year & latitude
     val dayOfYear = cal.get(Calendar.DAY_OF_YEAR)
     val decl = Math.toRadians(23.45 * sin(Math.toRadians(360.0 / 365.0 * (dayOfYear - 81))))
     val latRad = Math.toRadians(lat.coerceIn(-60.0, 60.0))
@@ -1788,18 +2457,16 @@ private fun computeIsNight(lat: Double, lng: Double): Boolean {
     val halfDayHours = Math.toDegrees(acos(cosH)) / 15.0
     val tzHours = cal.timeZone.getOffset(cal.timeInMillis) / 3600000.0
     val solarNoon = 12.0 + tzHours - (lng / 15.0)
-    val sunrise = solarNoon - halfDayHours
-    val sunset = solarNoon + halfDayHours
-    return hour < sunrise || hour >= sunset
+    return hour < (solarNoon - halfDayHours) || hour >= (solarNoon + halfDayHours)
 }
 
 private fun haversineMeters(a: LatLng, b: LatLng): Double {
     val r = 6371000.0
     val dLat = Math.toRadians(b.latitude - a.latitude)
     val dLng = Math.toRadians(b.longitude - a.longitude)
-    val sin1 = sin(dLat / 2.0)
-    val sin2 = sin(dLng / 2.0)
-    val c = 2.0 * asin(sqrt(sin1 * sin1 + cos(Math.toRadians(a.latitude)) * cos(Math.toRadians(b.latitude)) * sin2 * sin2))
+    val s1 = sin(dLat / 2.0)
+    val s2 = sin(dLng / 2.0)
+    val c = 2.0 * asin(sqrt(s1 * s1 + cos(Math.toRadians(a.latitude)) * cos(Math.toRadians(b.latitude)) * s2 * s2))
     return r * c
 }
 
@@ -1821,6 +2488,34 @@ private fun translateManeuver(type: String, modifier: String, street: String): S
         }
     }
     return if (street.isNotBlank() && type != "arrive") "$base على $street" else base
+}
+
+private suspend fun fetchWeatherText(lat: Double, lng: Double): String? = withContext(Dispatchers.IO) {
+    try {
+        val urlStr = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lng&current_weather=true"
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 6000
+            readTimeout = 6000
+        }
+        if (conn.responseCode != 200) return@withContext null
+        val json = JSONObject(conn.inputStream.bufferedReader().readText())
+        val cw = json.getJSONObject("current_weather")
+        val temp = cw.getDouble("temperature").roundToInt()
+        val code = cw.optInt("weathercode", 0)
+        val desc = when (code) {
+            0 -> "صافي"
+            1, 2 -> "غائم جزئياً"
+            3 -> "غائم"
+            in 45..48 -> "ضباب"
+            in 51..67 -> "مطر خفيف"
+            in 80..99 -> "مطر"
+            else -> "معتدل"
+        }
+        "$temp° $desc"
+    } catch (_: Exception) {
+        null
+    }
 }
 
 private suspend fun fetchOsrmRoute(start: LatLng, end: LatLng, targetName: String): RouteInfo? = withContext(Dispatchers.IO) {
@@ -1852,32 +2547,22 @@ private suspend fun fetchOsrmRoute(start: LatLng, end: LatLng, targetName: Strin
                     val s = stepsArr.getJSONObject(i)
                     val maneuver = s.getJSONObject("maneuver")
                     val locArr = maneuver.getJSONArray("location")
-                    val type = maneuver.optString("type", "")
-                    val modifier = maneuver.optString("modifier", "")
-                    val street = s.optString("name", "")
-                    val stepDist = s.optDouble("distance", 0.0)
                     stepsList.add(
                         RouteStep(
-                            instruction = translateManeuver(type, modifier, street),
-                            distanceMeters = stepDist,
+                            instruction = translateManeuver(maneuver.optString("type", ""), maneuver.optString("modifier", ""), s.optString("name", "")),
+                            distanceMeters = s.optDouble("distance", 0.0),
                             location = LatLng(locArr.getDouble(1), locArr.getDouble(0)),
-                            streetName = street
+                            streetName = s.optString("name", "")
                         )
                     )
                 }
             }
         }
 
-        val distText = if (distMeters >= 1000) {
-            String.format(Locale.US, "%.1f كم", distMeters / 1000.0)
-        } else {
-            "${distMeters.roundToInt()} م"
-        }
+        val distText = if (distMeters >= 1000) String.format(Locale.US, "%.1f كم", distMeters / 1000.0) else "${distMeters.roundToInt()} م"
         val mins = (durSeconds / 60.0).roundToInt().coerceAtLeast(1)
-        val durText = "$mins دقيقة"
-
         val featureCollection = """{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":$geometry}]}"""
-        RouteInfo(distText, durText, featureCollection, end, targetName, stepsList)
+        RouteInfo(distText, "$mins دقيقة", featureCollection, end, targetName, stepsList)
     } catch (_: Exception) {
         null
     }
@@ -1893,21 +2578,302 @@ private suspend fun searchPhotonPlaces(query: String, near: LatLng): List<Search
             readTimeout = 8000
         }
         if (conn.responseCode != 200) return@withContext emptyList()
-        val body = conn.inputStream.bufferedReader().readText()
-        val features = JSONObject(body).optJSONArray("features") ?: return@withContext emptyList()
+        val features = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("features") ?: return@withContext emptyList()
         val out = mutableListOf<SearchPlace>()
         for (i in 0 until features.length()) {
             val f = features.getJSONObject(i)
             val props = f.getJSONObject("properties")
             val coords = f.getJSONObject("geometry").getJSONArray("coordinates")
             val name = props.optString("name", props.optString("street", "مكان"))
-            val city = props.optString("city", props.optString("state", ""))
-            val country = props.optString("country", "")
-            val subtitle = listOf(city, country).filter { it.isNotBlank() }.joinToString(" • ")
+            val subtitle = listOf(props.optString("city", props.optString("state", "")), props.optString("country", "")).filter { it.isNotBlank() }.joinToString(" • ")
             out.add(SearchPlace(name, subtitle, LatLng(coords.getDouble(1), coords.getDouble(0))))
         }
         out
     } catch (_: Exception) {
         emptyList()
     }
+}
+
+
+private fun loadOfflinePlaces(prefs: android.content.SharedPreferences): List<SearchPlace> {
+    return try {
+        val raw = prefs.getString("offline_places_json", "[]") ?: "[]"
+        val arr = JSONArray(raw)
+        val out = mutableListOf<SearchPlace>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            out.add(
+                SearchPlace(
+                    name = o.optString("name", "مكان"),
+                    subtitle = o.optString("subtitle", ""),
+                    latLng = LatLng(o.getDouble("lat"), o.getDouble("lng")),
+                    category = o.optString("category", "")
+                )
+            )
+        }
+        out
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+private fun saveOfflinePlaces(prefs: android.content.SharedPreferences, places: List<SearchPlace>) {
+    try {
+        val arr = JSONArray()
+        places.take(120).forEach { p ->
+            arr.put(
+                JSONObject()
+                    .put("name", p.name)
+                    .put("subtitle", p.subtitle)
+                    .put("lat", p.latLng.latitude)
+                    .put("lng", p.latLng.longitude)
+                    .put("category", p.category)
+            )
+        }
+        prefs.edit().putString("offline_places_json", arr.toString()).apply()
+    } catch (_: Exception) {}
+}
+
+private fun filterOfflinePlaces(places: List<SearchPlace>, query: String, category: String = ""): List<SearchPlace> {
+    val q = query.trim().lowercase(Locale.getDefault())
+    return places.filter { p ->
+        val catMatch = category.isNotBlank() && p.category.equals(category, ignoreCase = true)
+        val textMatch = q.isNotBlank() && (
+            p.name.lowercase(Locale.getDefault()).contains(q) ||
+                p.subtitle.lowercase(Locale.getDefault()).contains(q)
+            )
+        catMatch || textMatch
+    }.ifEmpty { places.take(15) }
+}
+
+private fun arabicDirection(bearingDeg: Double): String {
+    val b = ((bearingDeg % 360.0) + 360.0) % 360.0
+    return when {
+        b < 22.5 || b >= 337.5 -> "الشمال"
+        b < 67.5 -> "الشمال الشرقي"
+        b < 112.5 -> "الشرق"
+        b < 157.5 -> "الجنوب الشرقي"
+        b < 202.5 -> "الجنوب"
+        b < 247.5 -> "الجنوب الغربي"
+        b < 292.5 -> "الغرب"
+        else -> "الشمال الغربي"
+    }
+}
+
+private fun computeBearingDeg(start: LatLng, end: LatLng): Double {
+    val lat1 = Math.toRadians(start.latitude)
+    val lat2 = Math.toRadians(end.latitude)
+    val dLon = Math.toRadians(end.longitude - start.longitude)
+    val y = sin(dLon) * cos(lat2)
+    val x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon)
+    return Math.toDegrees(atan2(y, x))
+}
+
+private fun buildOfflineDirectRoute(start: LatLng, end: LatLng, targetName: String): RouteInfo {
+    val distMeters = haversineMeters(start, end)
+    val dir = arabicDirection(computeBearingDeg(start, end))
+    val distText = if (distMeters >= 1000) String.format(Locale.US, "%.1f كم", distMeters / 1000.0) else "${distMeters.roundToInt()} م"
+    val mins = (distMeters / (35_000.0 / 60.0)).roundToInt().coerceAtLeast(1)
+    val geoJson = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{},\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[${start.longitude},${start.latitude}],[${end.longitude},${end.latitude}]]}}]}"
+    val steps = listOf(
+        RouteStep(
+            instruction = "توجّه نحو $dir (أوفلاين - خط مباشر)",
+            distanceMeters = distMeters,
+            location = start,
+            streetName = targetName
+        ),
+        RouteStep(
+            instruction = "وصلت إلى $targetName",
+            distanceMeters = 0.0,
+            location = end,
+            streetName = targetName
+        )
+    )
+    return RouteInfo(distText, "$mins د تقر.", geoJson, end, targetName, steps)
+}
+
+
+private fun isNetworkAvailable(context: Context): Boolean {
+    return try {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    } catch (_: SecurityException) {
+        true
+    } catch (_: Exception) {
+        true
+    }
+}
+
+private fun prepareBundledMbtiles(context: Context): String? {
+    return try {
+        val assetName = "cairo_giza.mbtiles"
+        val outFile = File(context.filesDir, assetName)
+        if (outFile.exists() && outFile.length() > 1024) {
+            return outFile.absolutePath
+        }
+        context.assets.open(assetName).use { input ->
+            outFile.outputStream().use { output ->
+                input.copyTo(output)
+            }
+        }
+        if (outFile.exists() && outFile.length() > 1024) outFile.absolutePath else null
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun buildOfflineVectorStyleJson(mbtilesPath: String, isNight: Boolean): String {
+    val bg = if (isNight) "#0f172a" else "#eef2f6"
+    val landColor = if (isNight) "#11221e" else "#d9f0dc"
+    val siteColor = if (isNight) "#1e293b" else "#e2e8f0"
+    val water = if (isNight) "#1e3a5f" else "#93c5fd"
+    val building = if (isNight) "#1e293b" else "#cbd5e1"
+    val roadMinor = if (isNight) "#334155" else "#ffffff"
+    val roadMid = if (isNight) "#475569" else "#fde68a"
+    val roadMajor = if (isNight) "#64748b" else "#f59e0b"
+    return """
+    {
+      "version": 8,
+      "name": "Mojassam Offline Cairo/Giza Shortbread",
+      "sources": {
+        "offline_cairo": {
+          "type": "vector",
+          "url": "mbtiles://$mbtilesPath"
+        }
+      },
+      "layers": [
+        { "id": "bg", "type": "background", "paint": { "background-color": "$bg" } },
+        { "id": "land_green", "type": "fill", "source": "offline_cairo", "source-layer": "land", "filter": ["in", "kind", "forest", "park", "grass", "recreation_ground", "village_green", "meadow"], "paint": { "fill-color": "$landColor" } },
+        { "id": "sites", "type": "fill", "source": "offline_cairo", "source-layer": "sites", "paint": { "fill-color": "$siteColor", "fill-opacity": 0.65 } },
+        { "id": "water_polygons", "type": "fill", "source": "offline_cairo", "source-layer": "water_polygons", "paint": { "fill-color": "$water" } },
+        { "id": "water_lines", "type": "line", "source": "offline_cairo", "source-layer": "water_lines", "paint": { "line-color": "$water", "line-width": 2.0 } },
+        { "id": "buildings_3d", "type": "fill-extrusion", "source": "offline_cairo", "source-layer": "buildings", "minzoom": 13, "paint": { "fill-extrusion-color": "$building", "fill-extrusion-height": 12, "fill-extrusion-opacity": 0.85 } },
+        { "id": "streets_minor", "type": "line", "source": "offline_cairo", "source-layer": "streets", "filter": ["in", "kind", "service", "residential", "living_street", "unclassified", "road"], "paint": { "line-color": "$roadMinor", "line-width": 1.6 } },
+        { "id": "streets_mid", "type": "line", "source": "offline_cairo", "source-layer": "streets", "filter": ["in", "kind", "tertiary", "secondary"], "paint": { "line-color": "$roadMid", "line-width": 2.8 } },
+        { "id": "streets_major", "type": "line", "source": "offline_cairo", "source-layer": "streets", "filter": ["in", "kind", "primary", "trunk", "motorway"], "paint": { "line-color": "$roadMajor", "line-width": 3.8 } }
+      ]
+    }
+    """.trimIndent()
+}
+
+private fun openOfflineNavApp(context: Context, start: LatLng, dest: LatLng, label: String) {
+    val encodedLabel = URLEncoder.encode(label, "UTF-8")
+    // 1. Try Organic Maps direct route intent
+    val omUri = Uri.parse(
+        "om://route?sll=${start.latitude},${start.longitude}&saddr=موقعي" +
+            "&dll=${dest.latitude},${dest.longitude}&daddr=$encodedLabel&type=vehicle"
+    )
+    try {
+        val intent = Intent(Intent.ACTION_VIEW, omUri).apply {
+            setPackage("app.organicmaps")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+        return
+    } catch (_: Exception) {}
+
+    // 2. Try OsmAnd+ / OsmAnd geo intent
+    val geoUri = Uri.parse("geo:${dest.latitude},${dest.longitude}?q=${dest.latitude},${dest.longitude}($encodedLabel)")
+    for (pkg in listOf("net.osmand.plus", "net.osmand")) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, geoUri).apply {
+                setPackage(pkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            return
+        } catch (_: Exception) {}
+    }
+
+    // 3. Fallback to any map app on the car screen
+    try {
+        val intent = Intent(Intent.ACTION_VIEW, geoUri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        Toast.makeText(context, "ثبّت تطبيق Organic Maps أو OsmAnd للملاحة أوفلاين", Toast.LENGTH_LONG).show()
+    }
+}
+
+private fun openOfflineNavSearch(context: Context, query: String) {
+    val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+    val geoUri = Uri.parse("geo:0,0?q=$encoded")
+    for (pkg in listOf("app.organicmaps", "net.osmand.plus", "net.osmand")) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, geoUri).apply {
+                setPackage(pkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            return
+        } catch (_: Exception) {}
+    }
+    try {
+        val intent = Intent(Intent.ACTION_VIEW, geoUri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        Toast.makeText(context, "ثبّت تطبيق Organic Maps أو OsmAnd للملاحة أوفلاين", Toast.LENGTH_LONG).show()
+    }
+}
+
+
+private fun defaultCairoGizaPlaces(): List<SearchPlace> = listOf(
+    SearchPlace("أهرامات الجيزة", "الجيزة • معلم سياحي", LatLng(29.9792, 31.1342), "saved"),
+    SearchPlace("المتحف المصري الكبير", "الهرم • الجيزة", LatLng(29.9949, 31.1194), "saved"),
+    SearchPlace("ميدان التحرير", "وسط البلد • القاهرة", LatLng(30.0444, 31.2357), "saved"),
+    SearchPlace("برج القاهرة", "الزمالك • القاهرة", LatLng(30.0459, 31.2243), "saved"),
+    SearchPlace("مطار القاهرة الدولي", "مصر الجديدة • القاهرة", LatLng(30.1219, 31.4056), "saved"),
+    SearchPlace("مول مصر", "6 أكتوبر • الجيزة", LatLng(29.9718, 31.0168), "saved"),
+    SearchPlace("مول العرب", "6 أكتوبر • الجيزة", LatLng(30.0067, 30.9737), "saved"),
+    SearchPlace("سيتي ستارز", "مدينة نصر • القاهرة", LatLng(30.0729, 31.3459), "saved"),
+    SearchPlace("كايرو فيستيفال سيتي", "التجمع الخامس • القاهرة", LatLng(30.0299, 31.4084), "saved"),
+    SearchPlace("مسجد الحسين", "الحسين • القاهرة", LatLng(30.0478, 31.2624), "saved"),
+    SearchPlace("قلعة صلاح الدين", "القاهرة التاريخية", LatLng(30.0298, 31.2611), "saved"),
+    SearchPlace("الزمالك", "القاهرة", LatLng(30.0609, 31.2197), "saved"),
+    SearchPlace("الدقي", "الجيزة", LatLng(30.0385, 31.2121), "saved"),
+    SearchPlace("المهندسين", "الجيزة", LatLng(30.0561, 31.2001), "saved"),
+    SearchPlace("الهرم", "الجيزة", LatLng(29.9950, 31.1600), "saved"),
+    SearchPlace("فيصل", "الجيزة", LatLng(30.0055, 31.1750), "saved"),
+    SearchPlace("حدائق الأهرام", "الجيزة", LatLng(29.9698, 31.0956), "saved"),
+    SearchPlace("الشيخ زايد", "الجيزة", LatLng(30.0445, 30.9850), "saved"),
+    SearchPlace("المعادي", "القاهرة", LatLng(29.9602, 31.2569), "saved"),
+    SearchPlace("مدينة نصر", "القاهرة", LatLng(30.0511, 31.3656), "saved"),
+    SearchPlace("مستشفى قصر العيني", "القاهرة", LatLng(30.0315, 31.2294), "HOSPITALS"),
+    SearchPlace("مستشفى دار الفؤاد", "6 أكتوبر • الجيزة", LatLng(29.9967, 30.9665), "HOSPITALS")
+)
+
+private fun loadBundledPlacesFromAssets(context: Context): List<SearchPlace> {
+    val out = mutableListOf<SearchPlace>()
+    try {
+        context.assets.open("cairo_giza_places.csv").bufferedReader(Charsets.UTF_8).useLines { lines ->
+            lines.forEachIndexed { idx, rawLine ->
+                val line = rawLine.trim()
+                if (line.isBlank()) return@forEachIndexed
+                if (idx == 0 && (line.lowercase(Locale.ROOT).contains("lat") || line.lowercase(Locale.ROOT).contains("name"))) return@forEachIndexed
+                val sep = if (line.contains('\t')) '\t' else ','
+                val parts = line.split(sep).map { it.trim().trim('"') }
+                if (parts.size >= 3) {
+                    val latFirst = parts[0].toDoubleOrNull()
+                    val lngSecond = parts[1].toDoubleOrNull()
+                    if (latFirst != null && lngSecond != null && parts[2].isNotBlank()) {
+                        out.add(SearchPlace(parts[2], parts.getOrNull(3).orEmpty(), LatLng(latFirst, lngSecond), parts.getOrNull(3).orEmpty()))
+                    } else {
+                        val lat = parts[1].toDoubleOrNull()
+                        val lng = parts[2].toDoubleOrNull()
+                        if (lat != null && lng != null && parts[0].isNotBlank()) {
+                            out.add(SearchPlace(parts[0], parts.getOrNull(3).orEmpty(), LatLng(lat, lng), parts.getOrNull(3).orEmpty()))
+                        }
+                    }
+                }
+            }
+        }
+    } catch (_: Exception) {
+        // Optional asset file not bundled yet
+    }
+    return out
 }
