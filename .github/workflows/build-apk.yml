@@ -13,6 +13,29 @@ jobs:
       - name: Checkout project
         uses: actions/checkout@v4
 
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Bundle offline Noto Sans Regular font glyphs (Arabic & English labels)
+        run: |
+          if [ ! -d "app/src/main/assets/fonts/Noto Sans Regular" ]; then
+            git clone --depth 1 https://github.com/protomaps/basemaps-assets.git /tmp/bm-assets
+            mkdir -p "app/src/main/assets/fonts"
+            cp -r "/tmp/bm-assets/fonts/Noto Sans Regular" "app/src/main/assets/fonts/Noto Sans Regular"
+            echo "Bundled Noto Sans Regular offline font glyphs."
+          fi
+
+      - name: Build offline road routing graph from cairo_giza.mbtiles
+        run: |
+          if [ -f "app/src/main/assets/cairo_giza.mbtiles" ] && [ -f "tools/extract_road_graph.py" ]; then
+            pip install --quiet mapbox-vector-tile
+            python3 tools/extract_road_graph.py
+          else
+            echo "Skipping road graph extraction (missing mbtiles or script)."
+          fi
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
