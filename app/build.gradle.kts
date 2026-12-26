@@ -12,8 +12,8 @@ android {
         applicationId = "com.mojassam.launcher"
         minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.1.0"
+        versionCode = 4
+        versionName = "3.0.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -63,5 +63,7 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
 
     // Real 3D Vector Maps (OpenGL ES build for best compatibility on car head units)
+    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar"))))
+
     implementation("org.maplibre.gl:android-sdk-opengl:13.6.1")
 }
