@@ -1873,7 +1873,7 @@ private fun add3DBuildingsLayer(style: Style, isNight: Boolean) {
     style.addLayer(layer)
 }
 
-private fun createCarMarkerBitmap(style: CarMarkerStyle, colorHex: String): Bitmap {
+private fun createCarMarkerBitmap(markerStyle: CarMarkerStyle, colorHex: String): Bitmap {
     val size = 140
     val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bmp)
@@ -1901,7 +1901,7 @@ private fun createCarMarkerBitmap(style: CarMarkerStyle, colorHex: String): Bitm
     val headlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = AndroidColor.parseColor("#FEF08A"); style = Paint.Style.FILL }
     val taillightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = AndroidColor.parseColor("#DC2626"); style = Paint.Style.FILL }
 
-    when (style) {
+    when (markerStyle) {
         CarMarkerStyle.ARROW -> {
             val outer = Path().apply {
                 moveTo(cx, cy - 44f)
