@@ -385,7 +385,22 @@ fun CarLauncherScreen() {
     var is3DView by remember { mutableStateOf(true) }
     var activeTab by remember { mutableStateOf(WidgetTab.YOUTUBE) }
 
-    var currentLocation by remember { mutableStateOf(LatLng(30.0444, 31.2357)) }
+    var currentLocation by remember {
+        mutableStateOf(
+            if (prefs.contains("last_real_lat") && prefs.contains("last_real_lng")) {
+                LatLng(
+                    prefs.getFloat("last_real_lat", 30.0444f).toDouble(),
+                    prefs.getFloat("last_real_lng", 31.2357f).toDouble()
+                )
+            } else {
+                LatLng(30.0444, 31.2357)
+            }
+        )
+    }
+    var offlineRoadGraph by remember { mutableStateOf<OfflineRoadGraph?>(null) }
+    LaunchedEffect(Unit) {
+        offlineRoadGraph = withContext(Dispatchers.IO) { loadOfflineRoadGraph(context) }
+    }
     var lastTripLocation by remember { mutableStateOf<LatLng?>(null) }
     var currentBearing by remember { mutableFloatStateOf(0f) }
     var speedKmh by remember { mutableIntStateOf(0) }
@@ -589,17 +604,28 @@ fun CarLauncherScreen() {
                     speakArabic("بدأ التوجيه. $first")
                 }
             } else {
-                val offlineRoute = buildOfflineDirectRoute(currentLocation, dest, label)
-                activeRoute = offlineRoute
+                val graph = offlineRoadGraph
+                val roadRoute = if (graph != null) {
+                    withContext(Dispatchers.Default) {
+                        computeOfflineRoadRoute(graph, currentLocation, dest, label)
+                    }
+                } else null
+                val chosenRoute = roadRoute ?: buildOfflineDirectRoute(currentLocation, dest, label)
+                activeRoute = chosenRoute
                 currentStepIndex = 0
                 lastSpokenKey = ""
                 selectedPin = null
                 wallpaperMode = WallpaperMode.MAP
                 followCar = true
                 if (!isReroute) {
-                    val first = offlineRoute.steps.firstOrNull()?.instruction ?: "توجّه نحو وجهتك"
-                    speakArabic("لا يوجد إنترنت، تم رسم مسار مباشر أوفلاين. $first")
-                    Toast.makeText(context, "وضع أوفلاين: تم رسم مسار مباشر للمكان", Toast.LENGTH_SHORT).show()
+                    val first = chosenRoute.steps.firstOrNull()?.instruction ?: "توجّه نحو وجهتك"
+                    if (roadRoute != null) {
+                        speakArabic("بدأ التوجيه أوفلاين على الطريق. $first")
+                        Toast.makeText(context, "تم رسم مسار أوفلاين على الشوارع", Toast.LENGTH_SHORT).show()
+                    } else {
+                        speakArabic("لا يوجد إنترنت، تم رسم مسار مباشر أوفلاين. $first")
+                        Toast.makeText(context, "وضع أوفلاين: تم رسم مسار مباشر للمكان", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
@@ -608,7 +634,8 @@ fun CarLauncherScreen() {
     // Location Permission
     var hasLocationPermission by remember {
         mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
         )
     }
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -694,6 +721,10 @@ fun CarLauncherScreen() {
                 lastTripLocation = newLatLng
 
                 currentLocation = newLatLng
+                prefs.edit()
+                    .putFloat("last_real_lat", newLatLng.latitude.toFloat())
+                    .putFloat("last_real_lng", newLatLng.longitude.toFloat())
+                    .apply()
                 if (loc.hasBearing() && loc.speed > 1.0f) {
                     currentBearing = loc.bearing
                 }
@@ -712,7 +743,7 @@ fun CarLauncherScreen() {
                             CameraPosition.Builder()
                                 .target(newLatLng)
                                 .zoom(if (is3DView) 16.8 else 15.2)
-                                .tilt(if (is3DView) 58.0 else 0.0)
+                                .tilt(if (is3DView) 46.0 else 0.0)
                                 .bearing(if (is3DView) currentBearing.toDouble() else 0.0)
                                 .build()
                         ),
@@ -747,11 +778,55 @@ fun CarLauncherScreen() {
             try {
                 @SuppressLint("MissingPermission")
                 fun register() {
-                    if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                        locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 1f, listener)
+                    val providers = mutableListOf(
+                        LocationManager.GPS_PROVIDER,
+                        LocationManager.NETWORK_PROVIDER,
+                        LocationManager.PASSIVE_PROVIDER
+                    )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        providers.add(0, LocationManager.FUSED_PROVIDER)
                     }
-                    if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                        locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 3000L, 10f, listener)
+                    // Grab best cached location immediately so tablet jumps straight to real position indoors!
+                    var bestLast: Location? = null
+                    for (p in providers) {
+                        try {
+                            val loc = locationManager.getLastKnownLocation(p)
+                            if (loc != null) {
+                                val isBetterTime = bestLast == null || loc.time > bestLast!!.time + 120_000L
+                                val isBetterAcc = bestLast != null && loc.accuracy < bestLast!!.accuracy && (bestLast!!.time - loc.time) < 300_000L
+                                if (isBetterTime || isBetterAcc) {
+                                    bestLast = loc
+                                }
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    bestLast?.let { loc ->
+                        hasGpsFix = true
+                        val found = LatLng(loc.latitude, loc.longitude)
+                        currentLocation = found
+                        prefs.edit()
+                            .putFloat("last_real_lat", found.latitude.toFloat())
+                            .putFloat("last_real_lng", found.longitude.toFloat())
+                            .apply()
+                        mapRef?.animateCamera(
+                            CameraUpdateFactory.newCameraPosition(
+                                CameraPosition.Builder()
+                                    .target(found)
+                                    .zoom(if (is3DView) 15.8 else 14.8)
+                                    .tilt(if (is3DView) 46.0 else 0.0)
+                                    .build()
+                            ),
+                            600
+                        )
+                    }
+                    for (p in providers) {
+                        try {
+                            if (locationManager.isProviderEnabled(p)) {
+                                val minTime = if (p == LocationManager.GPS_PROVIDER) 1000L else 2500L
+                                val minDist = if (p == LocationManager.GPS_PROVIDER) 1f else 5f
+                                locationManager.requestLocationUpdates(p, minTime, minDist, listener)
+                            }
+                        } catch (_: Exception) {}
                     }
                 }
                 register()
@@ -861,7 +936,7 @@ fun CarLauncherScreen() {
                                         CameraPosition.Builder()
                                             .target(currentLocation)
                                             .zoom(if (is3DView) 16.8 else 15.0)
-                                            .tilt(if (is3DView) 58.0 else 0.0)
+                                            .tilt(if (is3DView) 46.0 else 0.0)
                                             .bearing(if (is3DView) currentBearing.toDouble() else 0.0)
                                             .build()
                                     )
@@ -1378,7 +1453,7 @@ fun CarLauncherScreen() {
                                 CameraPosition.Builder()
                                     .target(currentLocation)
                                     .zoom(if (is3DView) 16.8 else 15.2)
-                                    .tilt(if (is3DView) 58.0 else 0.0)
+                                    .tilt(if (is3DView) 46.0 else 0.0)
                                     .bearing(if (is3DView) currentBearing.toDouble() else 0.0)
                                     .build()
                             )
@@ -1442,7 +1517,7 @@ fun CarLauncherScreen() {
                             CameraPosition.Builder()
                                 .target(currentLocation)
                                 .zoom(if (is3DView) 16.8 else 15.2)
-                                .tilt(if (is3DView) 58.0 else 0.0)
+                                .tilt(if (is3DView) 46.0 else 0.0)
                                 .bearing(if (is3DView) currentBearing.toDouble() else 0.0)
                                 .build()
                         )
@@ -1735,12 +1810,13 @@ fun Real3DMapView(
     }
 
     val bundledMbtilesPath = remember { prepareBundledMbtiles(context) }
+    val hasBundledFonts = remember { hasBundledFontGlyphs(context) }
 
     LaunchedEffect(styleUrl, mapRef, isNight) {
         val map = mapRef ?: return@LaunchedEffect
         val online = isNetworkAvailable(context)
         val styleBuilder = if (!online && bundledMbtilesPath != null) {
-            Style.Builder().fromJson(buildOfflineVectorStyleJson(bundledMbtilesPath, isNight))
+            Style.Builder().fromJson(buildOfflineVectorStyleJson(bundledMbtilesPath, isNight, hasBundledFonts))
         } else {
             Style.Builder().fromUri(styleUrl)
         }
@@ -1789,7 +1865,7 @@ fun Real3DMapView(
                     map.cameraPosition = CameraPosition.Builder()
                         .target(carLocation)
                         .zoom(16.8)
-                        .tilt(if (is3DView) 58.0 else 0.0)
+                        .tilt(if (is3DView) 46.0 else 0.0)
                         .build()
 
                     map.addOnMapClickListener { latLng ->
@@ -2724,19 +2800,55 @@ private fun prepareBundledMbtiles(context: Context): String? {
     }
 }
 
-private fun buildOfflineVectorStyleJson(mbtilesPath: String, isNight: Boolean): String {
-    val bg = if (isNight) "#0f172a" else "#eef2f6"
-    val landColor = if (isNight) "#11221e" else "#d9f0dc"
+private fun hasBundledFontGlyphs(context: Context): Boolean {
+    return try {
+        val list = context.assets.list("fonts/Noto Sans Regular") ?: emptyArray()
+        list.isNotEmpty()
+    } catch (_: Exception) {
+        false
+    }
+}
+
+private fun buildOfflineVectorStyleJson(mbtilesPath: String, isNight: Boolean, withLabels: Boolean): String {
+    val bg = if (isNight) "#0b1220" else "#f1f5f9"
+    val landColor = if (isNight) "#0f241f" else "#d9f0dc"
     val siteColor = if (isNight) "#1e293b" else "#e2e8f0"
     val water = if (isNight) "#1e3a5f" else "#93c5fd"
     val building = if (isNight) "#1e293b" else "#cbd5e1"
+    val roadCasing = if (isNight) "#020617" else "#cbd5e1"
     val roadMinor = if (isNight) "#334155" else "#ffffff"
-    val roadMid = if (isNight) "#475569" else "#fde68a"
-    val roadMajor = if (isNight) "#64748b" else "#f59e0b"
+    val roadMid = if (isNight) "#475569" else "#fef08a"
+    val roadMajor = if (isNight) "#64748b" else "#fbbf24"
+    val labelText = if (isNight) "#f1f5f9" else "#0f172a"
+    val labelHalo = if (isNight) "#0f172a" else "#ffffff"
+
+    val glyphsLine = if (withLabels) {
+        ""glyphs": "asset://fonts/{fontstack}/{range}.pbf","
+    } else {
+        ""
+    }
+
+    val labelLayers = if (withLabels) {
+        """
+        ,{ "id": "water_labels", "type": "symbol", "source": "offline_cairo", "source-layer": "water_polygons_labels", "minzoom": 10,
+           "layout": { "text-field": ["coalesce", ["get", "name"], ["get", "name_en"], ""], "text-font": ["Noto Sans Regular"], "text-size": 12 },
+           "paint": { "text-color": "$water", "text-halo-color": "$labelHalo", "text-halo-width": 1.2 } },
+        { "id": "street_labels", "type": "symbol", "source": "offline_cairo", "source-layer": "street_labels", "minzoom": 13,
+          "layout": { "symbol-placement": "line", "text-field": ["coalesce", ["get", "name"], ["get", "name_en"], ""], "text-font": ["Noto Sans Regular"], "text-size": 11 },
+          "paint": { "text-color": "$labelText", "text-halo-color": "$labelHalo", "text-halo-width": 1.4 } },
+        { "id": "place_labels", "type": "symbol", "source": "offline_cairo", "source-layer": "place_labels", "minzoom": 9,
+          "layout": { "text-field": ["coalesce", ["get", "name"], ["get", "name_en"], ""], "text-font": ["Noto Sans Regular"], "text-size": ["match", ["get", "kind"], "city", 15, "town", 13, 12] },
+          "paint": { "text-color": "$labelText", "text-halo-color": "$labelHalo", "text-halo-width": 1.6 } }
+        """.trimIndent()
+    } else {
+        ""
+    }
+
     return """
     {
       "version": 8,
-      "name": "Mojassam Offline Cairo/Giza Shortbread",
+      "name": "Mojassam Offline Greater Cairo/Giza Shortbread",
+      $glyphsLine
       "sources": {
         "offline_cairo": {
           "type": "vector",
@@ -2746,13 +2858,15 @@ private fun buildOfflineVectorStyleJson(mbtilesPath: String, isNight: Boolean): 
       "layers": [
         { "id": "bg", "type": "background", "paint": { "background-color": "$bg" } },
         { "id": "land_green", "type": "fill", "source": "offline_cairo", "source-layer": "land", "filter": ["in", "kind", "forest", "park", "grass", "recreation_ground", "village_green", "meadow"], "paint": { "fill-color": "$landColor" } },
-        { "id": "sites", "type": "fill", "source": "offline_cairo", "source-layer": "sites", "paint": { "fill-color": "$siteColor", "fill-opacity": 0.65 } },
+        { "id": "sites", "type": "fill", "source": "offline_cairo", "source-layer": "sites", "paint": { "fill-color": "$siteColor", "fill-opacity": 0.7 } },
         { "id": "water_polygons", "type": "fill", "source": "offline_cairo", "source-layer": "water_polygons", "paint": { "fill-color": "$water" } },
-        { "id": "water_lines", "type": "line", "source": "offline_cairo", "source-layer": "water_lines", "paint": { "line-color": "$water", "line-width": 2.0 } },
+        { "id": "water_lines", "type": "line", "source": "offline_cairo", "source-layer": "water_lines", "paint": { "line-color": "$water", "line-width": 2.2 } },
         { "id": "buildings_3d", "type": "fill-extrusion", "source": "offline_cairo", "source-layer": "buildings", "minzoom": 13, "paint": { "fill-extrusion-color": "$building", "fill-extrusion-height": 12, "fill-extrusion-opacity": 0.85 } },
-        { "id": "streets_minor", "type": "line", "source": "offline_cairo", "source-layer": "streets", "filter": ["in", "kind", "service", "residential", "living_street", "unclassified", "road"], "paint": { "line-color": "$roadMinor", "line-width": 1.6 } },
-        { "id": "streets_mid", "type": "line", "source": "offline_cairo", "source-layer": "streets", "filter": ["in", "kind", "tertiary", "secondary"], "paint": { "line-color": "$roadMid", "line-width": 2.8 } },
-        { "id": "streets_major", "type": "line", "source": "offline_cairo", "source-layer": "streets", "filter": ["in", "kind", "primary", "trunk", "motorway"], "paint": { "line-color": "$roadMajor", "line-width": 3.8 } }
+        { "id": "streets_casing", "type": "line", "source": "offline_cairo", "source-layer": "streets", "filter": ["in", "kind", "tertiary", "secondary", "primary", "trunk", "motorway"], "paint": { "line-color": "$roadCasing", "line-width": 5.2 } },
+        { "id": "streets_minor", "type": "line", "source": "offline_cairo", "source-layer": "streets", "filter": ["in", "kind", "service", "residential", "living_street", "unclassified", "road"], "paint": { "line-color": "$roadMinor", "line-width": 1.8 } },
+        { "id": "streets_mid", "type": "line", "source": "offline_cairo", "source-layer": "streets", "filter": ["in", "kind", "tertiary", "secondary"], "paint": { "line-color": "$roadMid", "line-width": 3.0 } },
+        { "id": "streets_major", "type": "line", "source": "offline_cairo", "source-layer": "streets", "filter": ["in", "kind", "primary", "trunk", "motorway"], "paint": { "line-color": "$roadMajor", "line-width": 4.2 } }
+        $labelLayers
       ]
     }
     """.trimIndent()
@@ -2876,4 +2990,195 @@ private fun loadBundledPlacesFromAssets(context: Context): List<SearchPlace> {
         // Optional asset file not bundled yet
     }
     return out
+}
+
+
+private class OfflineRoadGraph(
+    val nodeCount: Int,
+    val lats: DoubleArray,
+    val lngs: DoubleArray,
+    val adjTo: Array<IntArray>,
+    val adjDist: Array<IntArray>,
+    val adjWeight: Array<IntArray>
+)
+
+private fun loadOfflineRoadGraph(context: Context): OfflineRoadGraph? {
+    return try {
+        val raw = context.assets.open("cairo_roads_graph.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
+        val json = JSONObject(raw)
+        val nArr = json.getJSONArray("n")
+        val eArr = json.getJSONArray("e")
+        val count = nArr.length() / 2
+        if (count < 2 || eArr.length() < 4) return null
+
+        val lats = DoubleArray(count)
+        val lngs = DoubleArray(count)
+        for (i in 0 until count) {
+            lats[i] = nArr.getDouble(i * 2)
+            lngs[i] = nArr.getDouble(i * 2 + 1)
+        }
+
+        val edgeCount = eArr.length() / 4
+        val deg = IntArray(count)
+        for (i in 0 until edgeCount) {
+            val u = eArr.getInt(i * 4)
+            val v = eArr.getInt(i * 4 + 1)
+            if (u in 0 until count && v in 0 until count) {
+                deg[u]++
+                deg[v]++
+            }
+        }
+
+        val adjTo = Array(count) { IntArray(deg[it]) }
+        val adjDist = Array(count) { IntArray(deg[it]) }
+        val adjWeight = Array(count) { IntArray(deg[it]) }
+        val pos = IntArray(count)
+
+        for (i in 0 until edgeCount) {
+            val u = eArr.getInt(i * 4)
+            val v = eArr.getInt(i * 4 + 1)
+            val d = eArr.getInt(i * 4 + 2).coerceAtLeast(1)
+            val w = eArr.getInt(i * 4 + 3).coerceAtLeast(1)
+            if (u in 0 until count && v in 0 until count) {
+                val pu = pos[u]++
+                adjTo[u][pu] = v
+                adjDist[u][pu] = d
+                adjWeight[u][pu] = w
+                val pv = pos[v]++
+                adjTo[v][pv] = u
+                adjDist[v][pv] = d
+                adjWeight[v][pv] = w
+            }
+        }
+        OfflineRoadGraph(count, lats, lngs, adjTo, adjDist, adjWeight)
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun findNearestGraphNode(graph: OfflineRoadGraph, target: LatLng): Int {
+    var bestIdx = -1
+    var bestD = Double.MAX_VALUE
+    val tLat = target.latitude
+    val tLng = target.longitude
+    for (i in 0 until graph.nodeCount) {
+        if (graph.adjTo[i].isEmpty()) continue
+        val dLat = graph.lats[i] - tLat
+        val dLng = graph.lngs[i] - tLng
+        val d2 = dLat * dLat + dLng * dLng
+        if (d2 < bestD) {
+            bestD = d2
+            bestIdx = i
+        }
+    }
+    return bestIdx
+}
+
+private fun computeOfflineRoadRoute(
+    graph: OfflineRoadGraph,
+    start: LatLng,
+    end: LatLng,
+    targetName: String
+): RouteInfo? {
+    val startNode = findNearestGraphNode(graph, start)
+    val endNode = findNearestGraphNode(graph, end)
+    if (startNode < 0 || endNode < 0 || startNode == endNode) return null
+
+    val n = graph.nodeCount
+    val gScore = DoubleArray(n) { Double.POSITIVE_INFINITY }
+    val cameFrom = IntArray(n) { -1 }
+    val closed = BooleanArray(n)
+    gScore[startNode] = 0.0
+
+    val endLat = graph.lats[endNode]
+    val endLng = graph.lngs[endNode]
+    fun heuristic(idx: Int): Double {
+        return haversineMeters(LatLng(graph.lats[idx], graph.lngs[idx]), LatLng(endLat, endLng)) * 0.70
+    }
+
+    val pq = PriorityQueue<Pair<Int, Double>>(compareBy { it.second })
+    pq.add(startNode to heuristic(startNode))
+
+    var expanded = 0
+    var reached = false
+    while (pq.isNotEmpty() && expanded < 120_000) {
+        val current = pq.poll()?.first ?: break
+        if (current == endNode) {
+            reached = true
+            break
+        }
+        if (closed[current]) continue
+        closed[current] = true
+        expanded++
+
+        val neighbors = graph.adjTo[current]
+        val weights = graph.adjWeight[current]
+        val curG = gScore[current]
+        for (i in neighbors.indices) {
+            val nb = neighbors[i]
+            if (closed[nb]) continue
+            val tentative = curG + weights[i]
+            if (tentative < gScore[nb]) {
+                cameFrom[nb] = current
+                gScore[nb] = tentative
+                pq.add(nb to (tentative + heuristic(nb)))
+            }
+        }
+    }
+
+    if (!reached) return null
+
+    val pathIndices = mutableListOf<Int>()
+    var cur = endNode
+    while (cur != -1) {
+        pathIndices.add(cur)
+        if (cur == startNode) break
+        cur = cameFrom[cur]
+    }
+    if (pathIndices.size < 2) return null
+    pathIndices.reverse()
+
+    val coordsList = mutableListOf<LatLng>()
+    coordsList.add(start)
+    for (idx in pathIndices) {
+        coordsList.add(LatLng(graph.lats[idx], graph.lngs[idx]))
+    }
+    coordsList.add(end)
+
+    var totalMeters = 0.0
+    for (i in 0 until coordsList.lastIndex) {
+        totalMeters += haversineMeters(coordsList[i], coordsList[i + 1])
+    }
+
+    // Build real turn-by-turn Arabic steps from bearing changes
+    val steps = mutableListOf<RouteStep>()
+    val firstDir = arabicDirection(computeBearingDeg(coordsList[0], coordsList[1]))
+    steps.add(RouteStep("ابدأ التحرك نحو $firstDir (أوفلاين)", totalMeters, coordsList[0], targetName))
+    var accumDist = 0.0
+    var prevBearing = computeBearingDeg(coordsList[0], coordsList[1])
+    for (i in 1 until coordsList.lastIndex) {
+        val segDist = haversineMeters(coordsList[i], coordsList[i + 1])
+        accumDist += segDist
+        val brg = computeBearingDeg(coordsList[i], coordsList[i + 1])
+        var turn = ((brg - prevBearing + 540.0) % 360.0) - 180.0
+        if (abs(turn) > 42.0 && accumDist > 60.0) {
+            val inst = when {
+                turn > 135.0 || turn < -135.0 -> "ارجع يو تيرن"
+                turn > 42.0 -> "انعطف يميناً"
+                else -> "انعطف يساراً"
+            }
+            steps.add(RouteStep(inst, accumDist, coordsList[i], ""))
+            accumDist = 0.0
+            prevBearing = brg
+        } else if (segDist > 20.0) {
+            prevBearing = brg
+        }
+    }
+    steps.add(RouteStep("وصلت إلى $targetName", 0.0, end, targetName))
+
+    val coordsJson = coordsList.joinToString(",") { "[${it.longitude},${it.latitude}]" }
+    val geoJson = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{},\"geometry\":{\"type\":\"LineString\",\"coordinates\":[$coordsJson]}}]}"
+    val distText = if (totalMeters >= 1000) String.format(Locale.US, "%.1f كم", totalMeters / 1000.0) else "${totalMeters.roundToInt()} م"
+    val mins = (totalMeters / (32_000.0 / 60.0)).roundToInt().coerceAtLeast(1)
+    return RouteInfo(distText, "$mins د أوفلاين", geoJson, end, targetName, steps)
 }
